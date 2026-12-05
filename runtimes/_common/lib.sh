@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# Shared helper functions for mu-bench per-runtime lifecycle workflows.
+
+set -euo pipefail
+
+mu_git_fetch_branch() {
+  local repo_url="$1"
+  local branch="$2"
+  local dest="$3"
+
+  if [[ -d "${dest}/.git" ]]; then
+    git -C "${dest}" remote set-url origin "${repo_url}"
+    git -C "${dest}" fetch --depth 1 origin "${branch}"
+    git -C "${dest}" checkout -f FETCH_HEAD
+    git -C "${dest}" clean -fdx
+  else
+    rm -rf "${dest}"
+    mkdir -p "$(dirname "${dest}")"
+    git clone --depth 1 --branch "${branch}" "${repo_url}" "${dest}"
+  fi
+}
+
+mu_emit_git_provenance() {
+  local src_dir="$1"
+  local repo_url="$2"
+  local branch="$3"
+  local out_json="$4"
+  local lock_rel="${5:-}"
+  local companions_json="${6:-}"
+  if [[ -z "${companions_json}" ]]; then
+    companions_json="{}"
+  fi
+
+  local sha short_sha ts clean_url tree_url archive_url
+  sha="$(git -C "${src_dir}" rev-parse HEAD)"
+  short_sha="$(git -C "${src_dir}" rev-parse --short=8 HEAD)"
+  ts="$(git -C "${src_dir}" show -s --format=%cI HEAD)"
+  clean_url="${repo_url%.git}"
+  tree_url="${clean_url}/tree/${sha}"
+  archive_url="${clean_url}/archive/${sha}.tar.gz"
+
+  python3 - "$out_json" "$repo_url" "$branch" "$sha" "$short_sha" "$ts" "$tree_url" "$archive_url" "$lock_rel" "$companions_json" <<'PY'
+import json, sys
+(
+    out_json, repo_url, branch, sha, short_sha, ts,
+    tree_url, archive_url, lock_rel, companions_raw
+) = sys.argv[1:11]
+companions = json.loads(companions_raw) if companions_raw else {}
+doc = {
+    "repo_url": repo_url,
+    "branch": branch,
+    "commit_sha": sha,
+    "short_sha": short_sha,
+    "commit_timestamp_utc": ts,
+    "tree_url": tree_url,
+    "archive_url": archive_url,
+    "companion_commits": companions,
+    "lockfile_rel_path": lock_rel if lock_rel else None,
+    "patches_applied": [],
+}
+with open(out_json, "w", encoding="utf-8") as fh:
+    json.dump(doc, fh, indent=2)
+PY
+}
+
+mu_resolve_model_gguf() {
+  local model_path="${1:-}"
+  local ollama_tag="${2:-}"
+  local model_dir="${MU_BENCH_MODEL_DIR:-}"
+
+  if [[ -n "${model_path}" && -f "${model_path}" ]]; then
+    printf '%s\n' "${model_path}"
+    return 0
+  fi
+  if [[ -n "${model_path}" && -f "${model_path%.gguf}_pure_q8_0.gguf" ]]; then
+    printf '%s\n' "${model_path%.gguf}_pure_q8_0.gguf"
+    return 0
+  fi
+
+  if [[ -n "${ollama_tag}" && -n "${model_dir}" ]]; then
+    local blob
+    blob="$(python3 - "$model_dir" "$ollama_tag" <<'PY'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+tag = sys.argv[2]
+repo, _, variant = tag.partition(":")
+variant = variant or "latest"
+for base in [root / "manifests" / "registry.ollama.ai" / "library" / repo / variant,
+             root / "ollama" / "manifests" / "registry.ollama.ai" / "library" / repo / variant]:
+    if base.is_file():
+        data = json.loads(base.read_text(encoding="utf-8"))
+        for layer in data.get("layers", []):
+            if layer.get("mediaType") == "application/vnd.ollama.image.model":
+                digest = layer["digest"].replace(":", "-")
+                for blob_dir in [root / "blobs", root / "ollama" / "blobs"]:
+                    cand = blob_dir / digest
+                    if cand.is_file():
+                        print(cand)
+                        sys.exit(0)
+PY
+)" || true
+    if [[ -n "${blob}" && -f "${blob}" ]]; then
+      printf '%s\n' "${blob}"
+      return 0
+    fi
+  fi
+
+  return 1
+}
+
+mu_detect_cc_cxx() {
+  if [[ -x "/opt/llvm-24/bin/clang" && -x "/opt/llvm-24/bin/clang++" ]]; then
+    export CC="/opt/llvm-24/bin/clang"
+    export CXX="/opt/llvm-24/bin/clang++"
+  elif command -v gcc >/dev/null 2>&1 && command -v g++ >/dev/null 2>&1; then
+    export CC="$(command -v gcc)"
+    export CXX="$(command -v g++)"
+  elif [[ -x "/opt/gcc-17/bin/gcc" && -x "/opt/gcc-17/bin/g++" ]]; then
+    export CC="/opt/gcc-17/bin/gcc"
+    export CXX="/opt/gcc-17/bin/g++"
+  else
+    export CC="${CC:-cc}"
+    export CXX="${CXX:-c++}"
+  fi
+}
+
+mu_emit_technical_config() {
+  local out_json="$1"
+  local compiler_banner="$2"
+  local compile_flags_json="$3"
+  local runtime_flags_json="$4"
+
+  python3 - "$out_json" "$compiler_banner" "$compile_flags_json" "$runtime_flags_json" <<'PY'
+import json, os, platform, sys
+out_json, cc_banner, cflags_raw, rflags_raw = sys.argv[1:5]
+doc = {
+    "soc": "SpacemiT K3 (riscv64)",
+    "isa_profile": "RVA23 + RVV 1.0",
+    "kernel_release": platform.release(),
+    "cpu_cluster": os.environ.get("MU_BENCH_CLUSTER", "X100"),
+    "cpu_affinity_mask": os.environ.get("MU_BENCH_MASK", "0x00FF"),
+    "threads": int(os.environ.get("MU_BENCH_THREADS", "8")),
+    "vlen_bits": int(os.environ.get("MU_BENCH_VLEN_BITS", "256")),
+    "ime_matrix": os.environ.get("MU_BENCH_IME", "false").lower() == "true",
+    "compiler_toolchain": cc_banner,
+    "compile_flags": json.loads(cflags_raw),
+    "runtime_flags": json.loads(rflags_raw),
+    "n_ctx": int(os.environ.get("MU_BENCH_N_CTX", "2048")),
+    "temperature": 0.0,
+    "memlock_ceiling_mib": 28672,
+}
+with open(out_json, "w", encoding="utf-8") as fh:
+    json.dump(doc, fh, indent=2)
+PY
+}
+
+mu_run_pinned() {
+  local mask="${MU_BENCH_MASK:-0x00FF}"
+  local ime="${MU_BENCH_IME:-false}"
+  local pin_bin="${MU_BENCH_AI_PIN:-}"
+  if [[ -n "${pin_bin}" && -x "${pin_bin}" ]]; then
+    local extra=()
+    if [[ "${ime}" == "true" ]]; then
+      extra+=(--ai-thread)
+    fi
+    "${pin_bin}" ai-pin --mask "${mask}" "${extra[@]}" -- "$@"
+  else
+    "$@"
+  fi
+}
+
+mu_run_with_rss() {
+  local rss_out="$1"
+  shift
+  python3 - "${rss_out}" "$@" <<'PY'
+import os, pathlib, resource, signal, subprocess, sys
+rss_out = pathlib.Path(sys.argv[1])
+timeout_s = int(os.environ.get("MU_BENCH_EXEC_TIMEOUT_SECS", "420"))
+proc = subprocess.Popen(sys.argv[2:], start_new_session=True)
+try:
+    rc = proc.wait(timeout=timeout_s)
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()
+    sys.stderr.write(f"execution timed out after {timeout_s}s\n")
+    rc = 124
+ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+rss_out.write_text(f"Maximum resident set size (kbytes): {int(ru.ru_maxrss)}\n", encoding="utf-8")
+sys.exit(rc)
+PY
+}
+
+mu_run_pinned_with_rss() {
+  local rss_out="$1"
+  shift
+  local mask="${MU_BENCH_MASK:-0x00FF}"
+  local ime="${MU_BENCH_IME:-false}"
+  local pin_bin="${MU_BENCH_AI_PIN:-}"
+  if [[ -n "${pin_bin}" && -x "${pin_bin}" ]]; then
+    local extra=()
+    if [[ "${ime}" == "true" ]]; then
+      extra+=(--ai-thread)
+    fi
+    mu_run_with_rss "${rss_out}" "${pin_bin}" ai-pin --mask "${mask}" "${extra[@]}" -- "$@"
+  else
+    mu_run_with_rss "${rss_out}" "$@"
+  fi
+}

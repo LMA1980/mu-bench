@@ -1,0 +1,225 @@
+schema_version = "1.0.0"
+
+[[runtimes]]
+id = "jero-engine"
+display_name = "Jero Engine (jero-diag)"
+enabled = true
+source_kind = "git"
+repo_url = "https://github.com/LMA1980/jero-engine.git"
+branch = "main"
+workflow_dir = "runtimes/jero-engine"
+license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
+category = "rust-rvv-ime"
+compiler_toolchain = "rustc + RVV 1.0"
+compile_flags = ["RUSTFLAGS=-C target-feature=+v", "cargo build --release -p jero-engine --bin jero-diag"]
+
+[[runtimes.profiles]]
+id = "x100-rvv"
+display_name = "Cluster 0 X100 (RVV 1.0, 6T)"
+cpu_cluster = "X100"
+cpu_affinity_mask = "0x003F"
+threads = 6
+vlen_bits = 256
+ime_matrix = false
+runtime_flags = ["--cluster", "x100", "--ime", "off", "--threads", "6", "--coord", "rayon"]
+
+[[runtimes.profiles]]
+id = "a100-ime"
+display_name = "Cluster 1 A100 (XSMTVDotII IME, 8T)"
+cpu_cluster = "A100"
+cpu_affinity_mask = "0xFF00"
+threads = 8
+vlen_bits = 1024
+ime_matrix = true
+runtime_flags = ["--cluster", "a100", "--ime", "on", "--threads", "8", "--coord", "rayon"]
+
+[[runtimes.profiles]]
+id = "both-phase-split"
+display_name = "Cross-Cluster Phase Split (A100 Prefill / X100 Decode)"
+cpu_cluster = "X100+A100"
+cpu_affinity_mask = "0xFF3F"
+threads = 14
+vlen_bits = 1024
+ime_matrix = true
+runtime_flags = ["--phase-policy", "a100-prefill-x100-decode", "--ime", "on", "--coord", "rayon"]
+
+[[runtimes.companion_repos]]
+name = "jero-core"
+repo_url = "https://github.com/LMA1980/jero-core.git"
+branch = "main"
+
+[[runtimes.companion_repos]]
+name = "jero-kernels-rvv"
+repo_url = "https://github.com/LMA1980/jero-kernels-rvv.git"
+branch = "main"
+
+[[runtimes.companion_repos]]
+name = "jero-tokenizer"
+repo_url = "https://github.com/LMA1980/jero-tokenizer.git"
+branch = "main"
+
+[[runtimes]]
+id = "llama-cpp-upstream"
+display_name = "llama.cpp (Upstream Master RVV 1.0)"
+enabled = true
+source_kind = "git"
+repo_url = "https://github.com/ggml-org/llama.cpp.git"
+branch = "master"
+workflow_dir = "runtimes/llama-cpp-upstream"
+license = "MIT"
+category = "cpp-rvv"
+compiler_toolchain = "gcc-17 / rva23"
+compile_flags = ["-DGGML_RVV=ON", "-DBUILD_SHARED_LIBS=OFF", "-DGGML_BACKEND_DL=OFF", "-DGGML_NATIVE=OFF"]
+
+[[runtimes.profiles]]
+id = "x100-rvv"
+display_name = "Cluster 0 X100 (RVV 1.0, 8T)"
+cpu_cluster = "X100"
+cpu_affinity_mask = "0x00FF"
+threads = 8
+vlen_bits = 256
+ime_matrix = false
+runtime_flags = ["-t", "8", "-c", "2048", "--mmap", "--mlock"]
+
+[[runtimes]]
+id = "llama-cpp-spacemit"
+display_name = "llama.cpp (SpacemiT IME2)"
+enabled = true
+source_kind = "git"
+repo_url = "https://github.com/spacemit-com/llama.cpp.git"
+branch = "mtmd-backend"
+workflow_dir = "runtimes/llama-cpp-spacemit"
+license = "MIT"
+category = "cpp-ime2"
+compiler_toolchain = "gcc-17 + spine-runtime"
+compile_flags = ["-DGGML_SPACEMIT=ON", "-DGGML_RVV=ON", "-DBUILD_SHARED_LIBS=OFF"]
+
+[[runtimes.companion_repos]]
+name = "spine-runtime"
+repo_url = "https://github.com/spacemit-com/spine-runtime.git"
+branch = "main"
+
+[[runtimes.profiles]]
+id = "hmp-ime2"
+display_name = "HMP X100+A100 (SpacemiT IME2, 8T)"
+cpu_cluster = "X100+A100"
+cpu_affinity_mask = "0xFFFF"
+threads = 8
+vlen_bits = 1024
+ime_matrix = true
+runtime_flags = ["-t", "8", "-c", "2048"]
+
+[[runtimes]]
+id = "ollama-upstream"
+display_name = "Ollama (Upstream Main RVV 1.0)"
+enabled = true
+source_kind = "git"
+repo_url = "https://github.com/ollama/ollama.git"
+branch = "main"
+workflow_dir = "runtimes/ollama-upstream"
+license = "MIT"
+category = "go-llama"
+compiler_toolchain = "go + gcc-17 / rva23"
+compile_flags = ["-DCMAKE_BUILD_TYPE=Release", "-DGGML_RVV=ON"]
+
+[[runtimes.profiles]]
+id = "x100-rvv"
+display_name = "Cluster 0 X100 (RVV 1.0, 8T)"
+cpu_cluster = "X100"
+cpu_affinity_mask = "0x00FF"
+threads = 8
+vlen_bits = 256
+ime_matrix = false
+runtime_flags = ["num_thread=8", "num_ctx=2048", "temperature=0.0"]
+
+[[runtimes]]
+id = "ollama-spacemit"
+display_name = "Ollama (SpacemiT Toolkit IME2)"
+enabled = true
+source_kind = "source_archive_pool"
+repo_url = "https://archive.spacemit.com/bianbu4/pool/main/s/spacemit-ollama-toolkit/"
+branch = "bianbu4/resolute-porting"
+workflow_dir = "runtimes/ollama-spacemit"
+license = "MIT"
+category = "go-ime2"
+compiler_toolchain = "spacemit-bianbu4-pool"
+compile_flags = ["CPU_RISCV64_SPACEMIT", "IME2"]
+
+[[runtimes.profiles]]
+id = "hmp-ime2"
+display_name = "HMP X100+A100 (SpacemiT IME2, 8T)"
+cpu_cluster = "X100+A100"
+cpu_affinity_mask = "0xFFFF"
+threads = 8
+vlen_bits = 1024
+ime_matrix = true
+runtime_flags = ["num_thread=8", "num_ctx=2048", "temperature=0.0"]
+
+[[runtimes]]
+id = "candle"
+display_name = "HuggingFace Candle (Pure Rust RVA23)"
+enabled = true
+source_kind = "git"
+repo_url = "https://github.com/huggingface/candle.git"
+branch = "main"
+workflow_dir = "runtimes/candle"
+license = "Apache-2.0"
+category = "rust-candle"
+compiler_toolchain = "rustc + RVV 1.0"
+compile_flags = ["RUSTFLAGS=-C target-feature=+v", "cargo build --release --bin candle-k3-bench"]
+
+[[runtimes.profiles]]
+id = "x100-rust"
+display_name = "Cluster 0 X100 (Pure Rust CPU, 8T)"
+cpu_cluster = "X100"
+cpu_affinity_mask = "0x00FF"
+threads = 8
+vlen_bits = 256
+ime_matrix = false
+runtime_flags = ["--threads", "8", "--n-ctx", "2048"]
+
+[[runtimes]]
+id = "ik-llama-cpp"
+display_name = "ik_llama.cpp (Quantized CPU Kernels)"
+enabled = true
+source_kind = "git"
+repo_url = "https://github.com/ikawrakow/ik_llama.cpp.git"
+branch = "main"
+workflow_dir = "runtimes/ik-llama-cpp"
+license = "MIT"
+category = "cpp-rvv"
+compiler_toolchain = "gcc-17 / rva23"
+compile_flags = ["-DGGML_RVV=ON", "-DBUILD_SHARED_LIBS=OFF", "-DGGML_NATIVE=OFF"]
+
+[[runtimes.profiles]]
+id = "x100-rvv"
+display_name = "Cluster 0 X100 (RVV 1.0, 8T)"
+cpu_cluster = "X100"
+cpu_affinity_mask = "0x00FF"
+threads = 8
+vlen_bits = 256
+ime_matrix = false
+runtime_flags = ["-t", "8", "-c", "2048"]
+
+[[runtimes]]
+id = "bitnet-cpp"
+display_name = "microsoft/BitNet (BitNet.cpp 1.58-bit)"
+enabled = true
+source_kind = "git"
+repo_url = "https://github.com/microsoft/BitNet.git"
+branch = "main"
+workflow_dir = "runtimes/bitnet-cpp"
+license = "MIT"
+category = "cpp-ternary"
+compiler_toolchain = "gcc-17 / rva23"
+compile_flags = ["-DBITNET_RISCV_V=ON", "-DBUILD_SHARED_LIBS=OFF"]
+
+[[runtimes.profiles]]
+id = "x100-rvv"
+display_name = "Cluster 0 X100 (Ternary TL/RVV, 8T)"
+cpu_cluster = "X100"
+cpu_affinity_mask = "0x00FF"
+threads = 8
+vlen_bits = 256
+ime_matrix = false
+runtime_flags = ["-t", "8", "-c", "2048"]

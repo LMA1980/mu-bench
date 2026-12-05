@@ -1,0 +1,3 @@
+id = "candle"
+stages = ["fetch", "build", "install", "configure", "execute", "measure"]
+binary = "candle-k3-bench"

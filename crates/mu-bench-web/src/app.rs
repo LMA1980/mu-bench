@@ -1,0 +1,761 @@
+//! Leptos 0.8 CSR interactive application for `mu-bench-web`.
+
+use std::collections::BTreeSet;
+
+use gloo_net::http::Request;
+use leptos::prelude::*;
+use mu_bench_schema::{
+    BatchIndex, BatchReport, FilterState, StatusFilter, compute_regression_report,
+    export_results_csv, render_reproduce_commands,
+};
+use wasm_bindgen_futures::spawn_local;
+
+use crate::view_model::{
+    PortalTab, bar_pct, compute_runtime_kpis, filter_comparison, format_duration_ms, status_badge,
+    transition_badge,
+};
+
+async fn fetch_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
+    let resp = Request::get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Network error fetching {url}: {e}"))?;
+    if !resp.ok() {
+        return Err(format!("HTTP {} fetching {url}", resp.status()));
+    }
+    resp.json::<T>()
+        .await
+        .map_err(|e| format!("JSON decode error for {url}: {e}"))
+}
+
+fn read_query_param(key: &str) -> Option<String> {
+    let window = web_sys::window()?;
+    let search = window.location().search().ok()?;
+    let trimmed = search.strip_prefix('?').unwrap_or(&search);
+    for pair in trimmed.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key && !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn sync_url_query(batch: &str, compare: Option<&str>, runtimes: &BTreeSet<String>) {
+    if let Some(window) = web_sys::window() {
+        if let Ok(history) = window.history() {
+            let mut params = vec![format!("batch={batch}")];
+            if let Some(cmp) = compare {
+                if !cmp.is_empty() {
+                    params.push(format!("compare={cmp}"));
+                }
+            }
+            if !runtimes.is_empty() {
+                let joined: Vec<&str> = runtimes.iter().map(String::as_str).collect();
+                params.push(format!("runtimes={}", joined.join(",")));
+            }
+            let new_url = format!("?{}", params.join("&"));
+            let _ =
+                history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&new_url));
+        }
+    }
+}
+
+fn copy_to_clipboard(text: &str) {
+    if let Some(window) = web_sys::window() {
+        let clipboard = window.navigator().clipboard();
+        let _ = clipboard.write_text(text);
+    }
+}
+
+/// Root Leptos CSR component.
+#[component]
+#[allow(clippy::too_many_lines)]
+pub fn App() -> impl IntoView {
+    let (index_sig, set_index) = signal::<Option<BatchIndex>>(None);
+    let (report_sig, set_report) = signal::<Option<BatchReport>>(None);
+    let (baseline_sig, set_baseline) = signal::<Option<BatchReport>>(None);
+    let (error_sig, set_error) = signal::<Option<String>>(None);
+    let (loading_sig, set_loading) = signal::<bool>(true);
+
+    let (filter_sig, set_filter) = signal::<FilterState>(FilterState::default());
+    let (tab_sig, set_tab) = signal::<PortalTab>(PortalTab::Stages);
+    let (copied_sig, set_copied) = signal::<Option<String>>(None);
+
+    // Initial load: fetch /data/batches/index.json -> default to latest batch + all runtimes selected
+    Effect::new(move || {
+        spawn_local(async move {
+            set_loading.set(true);
+            match fetch_json::<BatchIndex>("/data/batches/index.json").await {
+                Ok(idx) => {
+                    let requested_batch =
+                        read_query_param("batch").unwrap_or_else(|| idx.latest_batch_id.clone());
+                    let target_batch = if idx.batches.iter().any(|b| b.batch_id == requested_batch)
+                    {
+                        requested_batch
+                    } else {
+                        idx.latest_batch_id.clone()
+                    };
+                    let results_url = format!("/data/batches/{target_batch}/results.json");
+                    match fetch_json::<BatchReport>(&results_url).await {
+                        Ok(rep) => {
+                            let mut init_filter = FilterState::from_index_and_report(&idx, &rep);
+                            if let Some(q_rt) = read_query_param("runtimes") {
+                                let subset: BTreeSet<String> = q_rt
+                                    .split(',')
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToString::to_string)
+                                    .collect();
+                                if !subset.is_empty() {
+                                    init_filter.selected_runtimes = subset;
+                                }
+                            }
+                            if let Some(q_cmp) = read_query_param("compare") {
+                                if idx.batches.iter().any(|b| b.batch_id == q_cmp) {
+                                    init_filter.baseline_batch_id = Some(q_cmp);
+                                }
+                            }
+
+                            let base_id = init_filter.baseline_batch_id.clone();
+                            set_index.set(Some(idx));
+                            set_report.set(Some(rep));
+                            set_filter.set(init_filter);
+                            set_error.set(None);
+
+                            if let Some(bid) = base_id {
+                                if let Ok(base_rep) = fetch_json::<BatchReport>(&format!(
+                                    "/data/batches/{bid}/results.json"
+                                ))
+                                .await
+                                {
+                                    set_baseline.set(Some(base_rep));
+                                }
+                            }
+                        }
+                        Err(e) => set_error.set(Some(e)),
+                    }
+                }
+                Err(e) => set_error.set(Some(e)),
+            }
+            set_loading.set(false);
+        });
+    });
+
+    let on_select_batch = move |new_batch_id: String| {
+        if new_batch_id.is_empty() {
+            return;
+        }
+        spawn_local(async move {
+            set_loading.set(true);
+            let url = format!("/data/batches/{new_batch_id}/results.json");
+            match fetch_json::<BatchReport>(&url).await {
+                Ok(rep) => {
+                    set_filter.update(|f| {
+                        f.batch_id = rep.batch_id.clone();
+                        // Keep all newly discovered runtimes selected if none match.
+                        let valid: BTreeSet<String> =
+                            rep.runtimes.iter().map(|r| r.runtime_id.clone()).collect();
+                        if f.selected_runtimes.is_empty()
+                            || f.selected_runtimes.intersection(&valid).count() == 0
+                        {
+                            f.selected_runtimes = valid;
+                        }
+                        sync_url_query(
+                            &f.batch_id,
+                            f.baseline_batch_id.as_deref(),
+                            &f.selected_runtimes,
+                        );
+                    });
+                    set_report.set(Some(rep));
+                    set_error.set(None);
+                }
+                Err(e) => set_error.set(Some(e)),
+            }
+            set_loading.set(false);
+        });
+    };
+
+    let on_select_baseline = move |base_batch_id: String| {
+        set_filter.update(|f| {
+            f.baseline_batch_id = if base_batch_id.is_empty() {
+                None
+            } else {
+                Some(base_batch_id.clone())
+            };
+            sync_url_query(
+                &f.batch_id,
+                f.baseline_batch_id.as_deref(),
+                &f.selected_runtimes,
+            );
+        });
+        if base_batch_id.is_empty() {
+            set_baseline.set(None);
+            return;
+        }
+        spawn_local(async move {
+            if let Ok(rep) =
+                fetch_json::<BatchReport>(&format!("/data/batches/{base_batch_id}/results.json"))
+                    .await
+            {
+                set_baseline.set(Some(rep));
+            }
+        });
+    };
+
+    view! {
+        <div class="shell">
+            <header class="topbar">
+                <div class="brand">
+                    <span class="brand-badge">"K3 · RVA23"</span>
+                    <div>
+                        <h1>"SpacemiT K3 Monthly AI Runtime Benchmark"</h1>
+                        <p class="subtitle">
+                            "Stage-split telemetry (Load · Prefill · Compute · Decode), exact source provenance & regression history"
+                        </p>
+                    </div>
+                </div>
+
+                <div class="batch-controls">
+                    <label class="ctrl-group">
+                        <span>"Batch (Default: Latest)"</span>
+                        <select
+                            class="input-select"
+                            on:change=move |ev| on_select_batch(event_target_value(&ev))
+                        >
+                            {move || {
+                                let cur = filter_sig.get().batch_id;
+                                index_sig
+                                    .get()
+                                    .map(|idx| {
+                                        idx.batches
+                                            .into_iter()
+                                            .map(|b| {
+                                                let is_latest = b.batch_id == idx.latest_batch_id;
+                                                let selected = b.batch_id == cur;
+                                                let label = if is_latest {
+                                                    format!("{} (Latest · {}/{} ok)", b.batch_id, b.supported_pairs, b.total_models)
+                                                } else {
+                                                    format!("{} ({} ok)", b.batch_id, b.supported_pairs)
+                                                };
+                                                view! {
+                                                    <option value=b.batch_id selected=selected>{label}</option>
+                                                }
+                                            })
+                                            .collect_view()
+                                    })
+                                    .unwrap_or_default()
+                            }}
+                        </select>
+                    </label>
+
+                    <label class="ctrl-group">
+                        <span>"Compare Against"</span>
+                        <select
+                            class="input-select"
+                            on:change=move |ev| on_select_baseline(event_target_value(&ev))
+                        >
+                            <option value="">"None"</option>
+                            {move || {
+                                let cur_base = filter_sig.get().baseline_batch_id.unwrap_or_default();
+                                index_sig
+                                    .get()
+                                    .map(|idx| {
+                                        idx.batches
+                                            .into_iter()
+                                            .map(|b| {
+                                                let selected = b.batch_id == cur_base;
+                                                let bid = b.batch_id.clone();
+                                                view! {
+                                                    <option value=bid selected=selected>{b.batch_id}</option>
+                                                }
+                                            })
+                                            .collect_view()
+                                    })
+                                    .unwrap_or_default()
+                            }}
+                        </select>
+                    </label>
+                </div>
+            </header>
+
+            {move || {
+                error_sig.get().map(|err| {
+                    view! {
+                        <div class="alert-err">
+                            <strong>"Failed to load benchmark data: "</strong>
+                            <span>{err}</span>
+                        </div>
+                    }
+                })
+            }}
+
+            {move || {
+                if loading_sig.get() && report_sig.get().is_none() {
+                    return view! {
+                        <div class="loading-box">"Loading SpacemiT K3 benchmark batch..."</div>
+                    }
+                    .into_any();
+                }
+
+                let Some(report) = report_sig.get() else {
+                    return view! { <div class="loading-box">"No published batches available yet."</div> }.into_any();
+                };
+
+                // Deduplicate runtime list preserving order
+                let mut unique_runtimes: Vec<(String, String, String)> = Vec::new();
+                let mut seen_ids = BTreeSet::new();
+                for rt in &report.runtimes {
+                    if seen_ids.insert(rt.runtime_id.clone()) {
+                        unique_runtimes.push((
+                            rt.runtime_id.clone(),
+                            rt.display_name.clone(),
+                            rt.provenance.short_sha.clone(),
+                        ));
+                    }
+                }
+
+                let filter = filter_sig.get();
+                let kpis = compute_runtime_kpis(&report, &filter);
+                let filtered_rows: Vec<mu_bench_schema::RuntimeModelResult> = filter
+                    .filter_results(&report)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                let max_decode = filtered_rows
+                    .iter()
+                    .filter_map(|r| r.stages.as_ref().map(|s| s.decode.decode_tok_per_s.mean))
+                    .fold(1.0_f64, f64::max);
+                let max_prefill = filtered_rows
+                    .iter()
+                    .filter_map(|r| r.stages.as_ref().map(|s| s.prefill.prefill_tok_per_s.mean))
+                    .fold(1.0_f64, f64::max);
+
+                let hw = report.hardware_target.clone();
+                let batch_id_for_links = report.batch_id.clone();
+                let report_for_select_all = report.clone();
+                let report_for_csv = report.clone();
+                let filter_for_csv = filter.clone();
+                let report_for_history = report.clone();
+                let report_for_repro = report.clone();
+                let report_for_raw = report.clone();
+
+                view! {
+                    <section class="hw-strip">
+                        <span><strong>"SoC: "</strong>{hw.soc}</span>
+                        <span><strong>"Arch: "</strong>{hw.arch}</span>
+                        <span><strong>"Topology: "</strong>{hw.cluster_topology}</span>
+                        <span><strong>"RAM / Memlock: "</strong>{format!("{} GiB / {} GiB", hw.total_ram_gib, hw.memlock_ceiling_gib)}</span>
+                        <span><strong>"Kernel: "</strong>{hw.kernel_release}</span>
+                        <span><strong>"Published: "</strong>{report.generated_at_utc.clone()}</span>
+                    </section>
+
+                    <section class="filter-bar">
+                        <div class="runtime-chips">
+                            <span class="chip-label">"Runtimes:"</span>
+                            <button
+                                class="chip-action"
+                                on:click=move |_| {
+                                    set_filter.update(|f| {
+                                        f.select_all_runtimes(&report_for_select_all);
+                                        sync_url_query(&f.batch_id, f.baseline_batch_id.as_deref(), &f.selected_runtimes);
+                                    });
+                                }
+                            >
+                                "Select All"
+                            </button>
+                            {unique_runtimes
+                                .into_iter()
+                                .map(|(rt_id, rt_name, short_sha)| {
+                                    let active = filter.selected_runtimes.contains(&rt_id);
+                                    let toggle_id = rt_id.clone();
+                                    let only_id = rt_id.clone();
+                                    view! {
+                                        <div class=if active { "chip-wrap active" } else { "chip-wrap" }>
+                                            <button
+                                                class="chip-toggle"
+                                                on:click=move |_| {
+                                                    set_filter.update(|f| {
+                                                        f.toggle_runtime(&toggle_id);
+                                                        sync_url_query(&f.batch_id, f.baseline_batch_id.as_deref(), &f.selected_runtimes);
+                                                    });
+                                                }
+                                            >
+                                                <span class="chip-check">{if active { "✓" } else { "○" }}</span>
+                                                <span>{rt_name}</span>
+                                                <code>{short_sha}</code>
+                                            </button>
+                                            <button
+                                                class="chip-only"
+                                                title="Show only this runtime"
+                                                on:click=move |_| {
+                                                    set_filter.update(|f| {
+                                                        f.select_only_runtime(&only_id);
+                                                        sync_url_query(&f.batch_id, f.baseline_batch_id.as_deref(), &f.selected_runtimes);
+                                                    });
+                                                }
+                                            >
+                                                "only"
+                                            </button>
+                                        </div>
+                                    }
+                                })
+                                .collect_view()}
+                        </div>
+
+                        <div class="secondary-filters">
+                            <input
+                                type="search"
+                                class="input-search"
+                                placeholder="Filter model, arch, quant (e.g. qwen, Q8_0, bitnet)..."
+                                prop:value=move || filter_sig.get().search_query
+                                on:input=move |ev| {
+                                    let val = event_target_value(&ev);
+                                    set_filter.update(|f| f.search_query = val);
+                                }
+                            />
+                            <select
+                                class="input-select"
+                                on:change=move |ev| {
+                                    let val = event_target_value(&ev);
+                                    set_filter.update(|f| f.wave = val.parse::<u8>().ok());
+                                }
+                            >
+                                <option value="">"All Waves (W1–W8)"</option>
+                                {(1..=8)
+                                    .map(|w| view! { <option value=w.to_string()>{format!("Wave {w}")}</option> })
+                                    .collect_view()}
+                            </select>
+                            <select
+                                class="input-select"
+                                on:change=move |ev| {
+                                    let val = event_target_value(&ev);
+                                    set_filter.update(|f| {
+                                        f.status = match val.as_str() {
+                                            "supported" => StatusFilter::SupportedOnly,
+                                            "failures" => StatusFilter::FailuresOnly,
+                                            _ => StatusFilter::All,
+                                        };
+                                    });
+                                }
+                            >
+                                <option value="all">"All Statuses"</option>
+                                <option value="supported">"Supported Only"</option>
+                                <option value="failures">"Refusals / Errors Only"</option>
+                            </select>
+                        </div>
+                    </section>
+
+                    <nav class="tabs">
+                        <button
+                            class=move || if tab_sig.get() == PortalTab::Stages { "tab active" } else { "tab" }
+                            on:click=move |_| set_tab.set(PortalTab::Stages)
+                        >
+                            "Stage-Split Comparison"
+                        </button>
+                        <button
+                            class=move || if tab_sig.get() == PortalTab::History { "tab active" } else { "tab" }
+                            on:click=move |_| set_tab.set(PortalTab::History)
+                        >
+                            "History: Improvements vs Regressions"
+                        </button>
+                        <button
+                            class=move || if tab_sig.get() == PortalTab::Reproduce { "tab active" } else { "tab" }
+                            on:click=move |_| set_tab.set(PortalTab::Reproduce)
+                        >
+                            "Reproduce & Source Provenance"
+                        </button>
+                        <button
+                            class=move || if tab_sig.get() == PortalTab::RawData { "tab active" } else { "tab" }
+                            on:click=move |_| set_tab.set(PortalTab::RawData)
+                        >
+                            "Raw Data & Exports"
+                        </button>
+                    </nav>
+
+                    <section class="kpi-grid">
+                        {kpis
+                            .into_iter()
+                            .map(|k| {
+                                view! {
+                                    <div class="kpi-card">
+                                        <div class="kpi-head">
+                                            <div>
+                                                <div class="kpi-title">{k.display_name}</div>
+                                                <div class="kpi-sub">{k.profile_name}</div>
+                                            </div>
+                                            <a class="sha-pill" href=k.tree_url target="_blank" rel="noopener">
+                                                {k.short_sha}
+                                            </a>
+                                        </div>
+                                        <div class="kpi-metrics">
+                                            <div>
+                                                <span class="lbl">"Supported"</span>
+                                                <strong>{format!("{} / {}", k.supported_count, k.total_count)}</strong>
+                                            </div>
+                                            <div>
+                                                <span class="lbl">"Median Prefill"</span>
+                                                <strong>{format!("{:.1} tok/s", k.median_prefill_tps)}</strong>
+                                            </div>
+                                            <div>
+                                                <span class="lbl">"Median Decode"</span>
+                                                <strong>{format!("{:.2} tok/s", k.median_decode_tps)}</strong>
+                                            </div>
+                                            <div>
+                                                <span class="lbl">"Peak DRAM BW"</span>
+                                                <strong>{format!("{:.2} GB/s", k.peak_bw_gbps)}</strong>
+                                            </div>
+                                            <div>
+                                                <span class="lbl">"Build+Install"</span>
+                                                <strong>{if k.build_install_s > 0.0 { format!("{:.1}s", k.build_install_s) } else { "—".to_string() }}</strong>
+                                            </div>
+                                            <div>
+                                                <span class="lbl">"Runtime-Only"</span>
+                                                <strong>{if k.runtime_only_s > 0.0 { format!("{:.1}s", k.runtime_only_s) } else { "—".to_string() }}</strong>
+                                            </div>
+                                        </div>
+                                    </div>
+                                }
+                            })
+                            .collect_view()}
+                    </section>
+
+                    {move || match tab_sig.get() {
+                        PortalTab::Stages => {
+                            let rows_view = filtered_rows
+                                .iter()
+                                .map(|r| {
+                                    let (badge_txt, badge_cls) = status_badge(r.status);
+                                    let (load_txt, rss_txt, ttft_txt, pref_txt, pref_pct, bw_txt, gops_txt, tpot_txt, dec_txt, dec_pct) =
+                                        match &r.stages {
+                                            Some(s) => (
+                                                format!("{:.0} ms", s.load.load_ms.mean),
+                                                format!("{:.0} MiB", s.load.peak_rss_mib),
+                                                format!("{:.1} ± {:.1} ms", s.prefill.ttft_ms.mean, s.prefill.ttft_ms.stddev),
+                                                format!("{:.2} ± {:.2}", s.prefill.prefill_tok_per_s.mean, s.prefill.prefill_tok_per_s.stddev),
+                                                bar_pct(s.prefill.prefill_tok_per_s.mean, max_prefill),
+                                                format!("{:.2} GB/s", s.compute.effective_mem_bw_gbps),
+                                                format!("{:.1} GOPS", s.compute.estimated_gops),
+                                                format!("{:.1} ms", s.decode.tpot_ms.mean),
+                                                format!("{:.2} ± {:.2}", s.decode.decode_tok_per_s.mean, s.decode.decode_tok_per_s.stddev),
+                                                bar_pct(s.decode.decode_tok_per_s.mean, max_decode),
+                                            ),
+                                            None => (
+                                                "—".into(), "—".into(), "—".into(), "—".into(), 0.0,
+                                                "—".into(), "—".into(), "—".into(), "—".into(), 0.0,
+                                            ),
+                                        };
+                                    let timing_txt = if r.run_timing.runtime_only_ms() > 0 || r.run_timing.build_and_install_ms() > 0 {
+                                        format!(
+                                            "{} / {}",
+                                            format_duration_ms(r.run_timing.build_and_install_ms()),
+                                            format_duration_ms(r.run_timing.runtime_only_ms())
+                                        )
+                                    } else {
+                                        "—".to_string()
+                                    };
+                                    let diag_txt = r.diagnostic.clone().unwrap_or_default();
+                                    view! {
+                                        <tr>
+                                            <td>
+                                                <div class="cell-main">{r.display_name.clone()}</div>
+                                                <div class="cell-sub">{format!("W{} · {} · {} · {:.2} GiB", r.wave, r.architecture, r.quantization, r.size_gib)}</div>
+                                            </td>
+                                            <td>
+                                                <div class="cell-main">{r.runtime_id.clone()}</div>
+                                                <div class="cell-sub">{r.profile_id.clone()}</div>
+                                            </td>
+                                            <td>
+                                                <span class=format!("status-pill {badge_cls}")>{badge_txt}</span>
+                                                {(!diag_txt.is_empty()).then(|| view! { <div class="diag-note">{diag_txt}</div> })}
+                                            </td>
+                                            <td>
+                                                <div>{load_txt}</div>
+                                                <div class="cell-sub">{rss_txt}</div>
+                                            </td>
+                                            <td>
+                                                <div class="cell-main">{format!("{pref_txt} tok/s")}</div>
+                                                <div class="bar-track"><div class="bar-fill prefill" style=format!("width: {pref_pct:.1}%")></div></div>
+                                                <div class="cell-sub">{format!("TTFT {ttft_txt}")}</div>
+                                            </td>
+                                            <td>
+                                                <div>{bw_txt}</div>
+                                                <div class="cell-sub">{gops_txt}</div>
+                                            </td>
+                                            <td>
+                                                <div class="cell-main">{format!("{dec_txt} tok/s")}</div>
+                                                <div class="bar-track"><div class="bar-fill decode" style=format!("width: {dec_pct:.1}%")></div></div>
+                                                <div class="cell-sub">{format!("TPOT {tpot_txt}")}</div>
+                                            </td>
+                                            <td>{timing_txt}</td>
+                                        </tr>
+                                    }
+                                })
+                                .collect_view();
+
+                            view! {
+                                <div class="table-wrap">
+                                    <table class="data-table">
+                                        <thead>
+                                            <tr>
+                                                <th>"Model (Wave · Arch · Quant)"</th>
+                                                <th>"Runtime / Profile"</th>
+                                                <th>"Status"</th>
+                                                <th>"Load (ms / RSS)"</th>
+                                                <th>"Prefill (tok/s · TTFT)"</th>
+                                                <th>"Compute (BW · GOPS)"</th>
+                                                <th>"Decode (tok/s · TPOT)"</th>
+                                                <th>"Build / Runtime"</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>{rows_view}</tbody>
+                                    </table>
+                                </div>
+                            }
+                            .into_any()
+                        }
+                        PortalTab::History => {
+                            let Some(base_rep) = baseline_sig.get() else {
+                                return view! {
+                                    <div class="empty-panel">
+                                        "Select a baseline batch in 'Compare Against' above to view month-over-month improvements vs. regressions."
+                                    </div>
+                                }
+                                .into_any();
+                            };
+                            let cmp = compute_regression_report(&report_for_history, &base_rep);
+                            let deltas = filter_comparison(&cmp, &filter);
+                            view! {
+                                <div class="history-panel">
+                                    <div class="history-summary">
+                                        <span class="status-pill ok">{format!("{} Improved (>+3%)", cmp.improved_count)}</span>
+                                        <span class="status-pill ok">{format!("{} Newly Supported", cmp.newly_supported_count)}</span>
+                                        <span class="status-pill err">{format!("{} Regressed (<-3%)", cmp.regressed_count)}</span>
+                                        <span class="status-pill err">{format!("{} Newly Broken", cmp.newly_broken_count)}</span>
+                                    </div>
+                                    <div class="table-wrap">
+                                        <table class="data-table">
+                                            <thead>
+                                                <tr>
+                                                    <th>"Model"</th>
+                                                    <th>"Runtime"</th>
+                                                    <th>"Change"</th>
+                                                    <th>"Decode (Base → Cur)"</th>
+                                                    <th>"Prefill (Base → Cur)"</th>
+                                                    <th>"TTFT Delta"</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                {deltas
+                                                    .into_iter()
+                                                    .map(|d| {
+                                                        let (b_txt, b_cls) = transition_badge(d.transition);
+                                                        let dec_txt = match (d.baseline_decode_tps, d.current_decode_tps, d.decode_delta_pct) {
+                                                            (Some(b), Some(c), Some(p)) => format!("{b:.2} → {c:.2} ({p:+.1}%)"),
+                                                            _ => "—".to_string(),
+                                                        };
+                                                        let pref_txt = match (d.baseline_prefill_tps, d.current_prefill_tps, d.prefill_delta_pct) {
+                                                            (Some(b), Some(c), Some(p)) => format!("{b:.1} → {c:.1} ({p:+.1}%)"),
+                                                            _ => "—".to_string(),
+                                                        };
+                                                        let ttft_txt = d.ttft_delta_pct.map_or_else(|| "—".to_string(), |p| format!("{p:+.1}%"));
+                                                        view! {
+                                                            <tr>
+                                                                <td>{d.display_name.clone()}</td>
+                                                                <td>{format!("{} ({})", d.runtime_id, d.profile_id)}</td>
+                                                                <td><span class=format!("status-pill {b_cls}")>{b_txt}</span></td>
+                                                                <td>{dec_txt}</td>
+                                                                <td>{pref_txt}</td>
+                                                                <td>{ttft_txt}</td>
+                                                            </tr>
+                                                        }
+                                                    })
+                                                    .collect_view()}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </div>
+                            }
+                            .into_any()
+                        }
+                        PortalTab::Reproduce => {
+                            let cards = filter
+                                .filter_runtimes(&report_for_repro)
+                                .into_iter()
+                                .map(|rt| {
+                                    let cmd_txt = render_reproduce_commands(rt, None);
+                                    let copy_txt = cmd_txt.clone();
+                                    let rt_key = format!("{}-{}", rt.runtime_id, rt.profile_id);
+                                    let rt_key_btn = rt_key.clone();
+                                    let bid = batch_id_for_links.clone();
+                                    let lock_link = rt.provenance.lockfile_rel_path.as_ref().map(|rel| {
+                                        format!("/data/batches/{bid}/{rel}")
+                                    });
+                                    let build_s = format_duration_ms(rt.timing.build_and_install_ms());
+                                    let run_s = format_duration_ms(rt.timing.runtime_only_ms());
+                                    view! {
+                                        <div class="repro-card">
+                                            <div class="repro-head">
+                                                <div>
+                                                    <h3>{format!("{} · {}", rt.display_name, rt.profile_display_name)}</h3>
+                                                    <div class="cell-sub">{format!("License: {} · Branch: {} · Commit: {}", rt.license, rt.provenance.branch, rt.provenance.commit_sha)}</div>
+                                                </div>
+                                                <div class="repro-links">
+                                                    <a href=rt.provenance.tree_url.clone() target="_blank" rel="noopener">"Browse Source"</a>
+                                                    <a href=rt.provenance.archive_url.clone() target="_blank" rel="noopener">"Download Archive"</a>
+                                                    {lock_link.map(|href| view! { <a href=href target="_blank" rel="noopener">"Cargo.lock"</a> })}
+                                                </div>
+                                            </div>
+                                            <div class="tech-grid">
+                                                <span><strong>"Cluster/Mask: "</strong>{format!("{} ({})", rt.technical_config.cpu_cluster, rt.technical_config.cpu_affinity_mask)}</span>
+                                                <span><strong>"Threads/VLEN: "</strong>{format!("{}T · {}b · IME={}", rt.technical_config.threads, rt.technical_config.vlen_bits, rt.technical_config.ime_matrix)}</span>
+                                                <span><strong>"Toolchain: "</strong>{rt.technical_config.compiler_toolchain.clone()}</span>
+                                                <span><strong>"Build+Install / Runtime: "</strong>{format!("{build_s} / {run_s}")}</span>
+                                                <span><strong>"Compile Flags: "</strong><code>{rt.technical_config.compile_flags.join(" ")}</code></span>
+                                                <span><strong>"Runtime Flags: "</strong><code>{rt.technical_config.runtime_flags.join(" ")}</code></span>
+                                            </div>
+                                            <pre class="code-box">{cmd_txt}</pre>
+                                            <button
+                                                class="btn-copy"
+                                                on:click=move |_| {
+                                                    copy_to_clipboard(&copy_txt);
+                                                    set_copied.set(Some(rt_key_btn.clone()));
+                                                }
+                                            >
+                                                {move || if copied_sig.get().as_deref() == Some(rt_key.as_str()) { "Copied ✓" } else { "Copy Reproduction Script" }}
+                                            </button>
+                                        </div>
+                                    }
+                                })
+                                .collect_view();
+                            view! { <div class="repro-grid">{cards}</div> }.into_any()
+                        }
+                        PortalTab::RawData => {
+                            let bid = report_for_raw.batch_id.clone();
+                            let csv_preview = export_results_csv(&report_for_csv, &filter_for_csv);
+                            let json_pretty = serde_json::to_string_pretty(&report_for_raw).unwrap_or_default();
+                            let preview_slice: String = json_pretty.chars().take(12_000).collect();
+                            view! {
+                                <div class="raw-panel">
+                                    <div class="download-row">
+                                        <a class="dl-btn" href=format!("/data/batches/{bid}/results.json") target="_blank">"Download results.json"</a>
+                                        <a class="dl-btn" href=format!("/data/batches/{bid}/results.csv") target="_blank">"Download results.csv"</a>
+                                        <a class="dl-btn" href=format!("/data/batches/{bid}/manifest.json") target="_blank">"Download manifest.json"</a>
+                                        <a class="dl-btn" href="/data/batches/index.json" target="_blank">"Download index.json"</a>
+                                    </div>
+                                    <h3>"Filtered CSV Preview"</h3>
+                                    <pre class="code-box">{csv_preview}</pre>
+                                    <h3>"Sanitized Batch JSON Preview (first 12 KB)"</h3>
+                                    <pre class="code-box">{preview_slice}</pre>
+                                </div>
+                            }
+                            .into_any()
+                        }
+                    }}
+                }
+                .into_any()
+            }}
+        </div>
+    }
+}
