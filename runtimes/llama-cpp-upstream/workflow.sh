@@ -51,8 +51,7 @@ case "${CMD}" in
       exit 0
     fi
     set +e
-    /usr/bin/time -v -o "${OUT_DIR}/time_v.log" \
-      mu_run_pinned "${STAGE_DIR}/bin/llama-bench" \
+    mu_run_pinned_with_rss "${OUT_DIR}/time_v.log" "${STAGE_DIR}/bin/llama-bench" \
       -m "${MODEL_FILE}" \
       -t "${MU_BENCH_THREADS:-8}" \
       -p "${MU_BENCH_PROMPT_TOKENS:-128}" \

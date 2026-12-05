@@ -50,7 +50,9 @@ pub fn exec_pinned(mask_hex: &str, ai_thread: bool, command: &[String]) -> Resul
                 .write(true)
                 .open("/proc/set_ai_thread")
                 .context("failed opening /proc/set_ai_thread")?;
-            writeln!(f, "{tid}").context("failed writing TID to /proc/set_ai_thread")?;
+            let payload = format!("{tid}\n");
+            f.write_all(payload.as_bytes())
+                .context("failed writing TID to /proc/set_ai_thread")?;
         }
     }
 

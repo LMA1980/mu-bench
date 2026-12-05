@@ -39,7 +39,12 @@ PY
     mu_emit_git_provenance "${SRC_DIR}" "${MU_BENCH_REPO_URL}" "${MU_BENCH_BRANCH}" "${OUT_DIR}/provenance.json" "" "${SPERT_META}"
     ;;
   build)
-    mu_detect_cc_cxx
+    if [[ -x "/usr/bin/gcc" && -x "/usr/bin/g++" ]]; then
+      export CC="/usr/bin/gcc"
+      export CXX="/usr/bin/g++"
+    else
+      mu_detect_cc_cxx
+    fi
     SPERT_DIR="$(find "${SPERT_STAGE}" -maxdepth 3 -type d -name include -exec dirname {} \; | head -n1)"
     if [[ -z "${SPERT_DIR}" ]]; then
       echo "Missing extracted spine-runtime SPERT_DIR under ${SPERT_STAGE}" >&2
@@ -67,7 +72,12 @@ PY
     fi
     ;;
   configure)
-    mu_detect_cc_cxx
+    if [[ -x "/usr/bin/gcc" && -x "/usr/bin/g++" ]]; then
+      export CC="/usr/bin/gcc"
+      export CXX="/usr/bin/g++"
+    else
+      mu_detect_cc_cxx
+    fi
     CC_VER="$("${CC}" --version | head -n1)"
     mu_emit_technical_config "${OUT_DIR}/technical_config.json" "${CC_VER}" \
       '["-DCMAKE_BUILD_TYPE=Release","-DGGML_SPACEMIT=ON","-DGGML_RVV=ON","-DBUILD_SHARED_LIBS=OFF"]' \
@@ -81,8 +91,7 @@ PY
     fi
     export LD_LIBRARY_PATH="${STAGE_DIR}/lib:${LD_LIBRARY_PATH:-}"
     set +e
-    /usr/bin/time -v -o "${OUT_DIR}/time_v.log" \
-      mu_run_pinned "${STAGE_DIR}/bin/llama-bench" \
+    mu_run_pinned_with_rss "${OUT_DIR}/time_v.log" "${STAGE_DIR}/bin/llama-bench" \
       -m "${MODEL_FILE}" \
       -t "${MU_BENCH_THREADS:-8}" \
       -p "${MU_BENCH_PROMPT_TOKENS:-128}" \

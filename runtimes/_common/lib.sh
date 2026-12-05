@@ -73,6 +73,10 @@ mu_resolve_model_gguf() {
     printf '%s\n' "${model_path}"
     return 0
   fi
+  if [[ -n "${model_path}" && -f "${model_path%.gguf}_pure_q8_0.gguf" ]]; then
+    printf '%s\n' "${model_path%.gguf}_pure_q8_0.gguf"
+    return 0
+  fi
 
   if [[ -n "${ollama_tag}" && -n "${model_dir}" ]]; then
     local blob
@@ -163,5 +167,35 @@ mu_run_pinned() {
     "${pin_bin}" ai-pin --mask "${mask}" "${extra[@]}" -- "$@"
   else
     "$@"
+  fi
+}
+
+mu_run_with_rss() {
+  local rss_out="$1"
+  shift
+  python3 - "${rss_out}" "$@" <<'PY'
+import pathlib, resource, subprocess, sys
+rss_out = pathlib.Path(sys.argv[1])
+proc = subprocess.run(sys.argv[2:])
+ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+rss_out.write_text(f"Maximum resident set size (kbytes): {int(ru.ru_maxrss)}\n", encoding="utf-8")
+sys.exit(proc.returncode)
+PY
+}
+
+mu_run_pinned_with_rss() {
+  local rss_out="$1"
+  shift
+  local mask="${MU_BENCH_MASK:-0x00FF}"
+  local ime="${MU_BENCH_IME:-false}"
+  local pin_bin="${MU_BENCH_AI_PIN:-}"
+  if [[ -n "${pin_bin}" && -x "${pin_bin}" ]]; then
+    local extra=()
+    if [[ "${ime}" == "true" ]]; then
+      extra+=(--ai-thread)
+    fi
+    mu_run_with_rss "${rss_out}" "${pin_bin}" ai-pin --mask "${mask}" "${extra[@]}" -- "$@"
+  else
+    mu_run_with_rss "${rss_out}" "$@"
   fi
 }

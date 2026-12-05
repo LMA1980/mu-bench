@@ -61,7 +61,7 @@ PY
     REPEATS="$(( ${MU_BENCH_REPEATS:-3} < 3 ? 3 : ${MU_BENCH_REPEATS:-3} ))"
 
     set +e
-    /usr/bin/time -v -o "${OUT_DIR}/time_v.log" \
+    mu_run_with_rss "${OUT_DIR}/time_v.log" \
       "${STAGE_DIR}/bin/jero-diag" \
       --model "${MODEL_FILE}" \
       --prompt "${PROMPT_STR}" \
