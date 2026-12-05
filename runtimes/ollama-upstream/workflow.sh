@@ -26,19 +26,28 @@ case "${CMD}" in
       -DCMAKE_C_COMPILER="${CC}" \
       -DCMAKE_CXX_COMPILER="${CXX}" \
       -DOLLAMA_VERSION="0.0.0-git-${SHA_SHORT}" \
+      -DOLLAMA_GO_OUTPUT="${BUILD_DIR}/ollama" \
       -DCMAKE_SYSTEM_IGNORE_PATH="/usr/local;/usr/local/lib;/usr/local/include"
-    cmake --build "${BUILD_DIR}" --target ollama-local -j "$(nproc)" || \
-      (cd "${SRC_DIR}" && go build -o "${BUILD_DIR}/ollama" .)
+    cmake --build "${BUILD_DIR}" --target ollama-local -j "$(nproc)"
     ;;
   install)
-    if [[ -x "${SRC_DIR}/ollama" ]]; then
-      install -m 755 "${SRC_DIR}/ollama" "${STAGE_DIR}/bin/ollama"
-    elif [[ -x "${BUILD_DIR}/ollama" ]]; then
+    if [[ -x "${BUILD_DIR}/ollama" ]]; then
       install -m 755 "${BUILD_DIR}/ollama" "${STAGE_DIR}/bin/ollama"
+    elif [[ -x "${SRC_DIR}/ollama" ]]; then
+      install -m 755 "${SRC_DIR}/ollama" "${STAGE_DIR}/bin/ollama"
+    else
+      echo "ollama binary missing after build in ${BUILD_DIR} or ${SRC_DIR}" >&2
+      exit 1
     fi
-    if [[ -d "${BUILD_DIR}/lib/ollama" ]]; then
-      rm -rf "${STAGE_DIR}/lib/ollama"
-      cp -a "${BUILD_DIR}/lib/ollama" "${STAGE_DIR}/lib/ollama"
+    if [[ ! -d "${BUILD_DIR}/lib/ollama" ]]; then
+      echo "ollama native runner payload missing in ${BUILD_DIR}/lib/ollama" >&2
+      exit 1
+    fi
+    rm -rf "${STAGE_DIR}/lib/ollama"
+    cp -a "${BUILD_DIR}/lib/ollama" "${STAGE_DIR}/lib/ollama"
+    if strings "${STAGE_DIR}/bin/ollama" "${STAGE_DIR}/lib/ollama/"*.so* 2>/dev/null | grep -q "CPU_RISCV64_SPACEMIT"; then
+      echo "ERROR: CPU_RISCV64_SPACEMIT leaked into upstream ollama build!" >&2
+      exit 1
     fi
     ;;
   configure)
@@ -49,15 +58,25 @@ case "${CMD}" in
     ;;
   execute)
     TAG="${MU_BENCH_OLLAMA_TAG:-}"
+    MODEL_FILE=""
     if [[ -z "${TAG}" ]]; then
-      echo '{"status":"skipped","diagnostic":"no ollama_tag for model"}' > "${OUT_DIR}/raw_exec.json"
-      exit 0
+      MODEL_FILE="$(mu_resolve_model_gguf "${MU_BENCH_MODEL_PATH:-}" "" || true)"
+      if [[ -z "${MODEL_FILE}" ]]; then
+        echo '{"status":"skipped","diagnostic":"checkpoint file not staged and no ollama_tag"}' > "${OUT_DIR}/raw_exec.json"
+        exit 0
+      fi
     fi
     OLLAMA_HOME="${MU_BENCH_MODEL_DIR:-${MU_BENCH_WORK_DIR}/models}"
     export OLLAMA_MODELS="${OLLAMA_HOME}/ollama"
     [[ -d "${OLLAMA_HOME}/blobs" ]] && export OLLAMA_MODELS="${OLLAMA_HOME}"
     PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
     export OLLAMA_HOST="127.0.0.1:${PORT}"
+    export OLLAMA_NUM_PARALLEL=1
+    export OLLAMA_MAX_LOADED_MODELS=1
+    export OLLAMA_KV_CACHE_TYPE=f16
+    export OLLAMA_VULKAN=0
+    export GGML_VULKAN=0
+    export OLLAMA_KEEP_ALIVE=30m
     export LD_LIBRARY_PATH="${STAGE_DIR}/lib:${STAGE_DIR}/lib/ollama:${LD_LIBRARY_PATH:-}"
 
     rm -f "${OUT_DIR}/eval_responses.json" "${OUT_DIR}/verification.json" "${OUT_DIR}/eval_meta.json"
@@ -65,12 +84,12 @@ case "${CMD}" in
     SRV_PID=$!
     trap 'kill "${SRV_PID}" 2>/dev/null || true; wait "${SRV_PID}" 2>/dev/null || true' EXIT
 
-    python3 - "${PORT}" "${TAG}" "${MU_BENCH_N_CTX:-2048}" "${MU_BENCH_THREADS:-8}" "${MU_BENCH_GEN_TOKENS:-64}" "${MU_BENCH_REPEATS:-3}" "${SRV_PID}" "${OUT_DIR}/raw_exec.json" "${MU_BENCH_EVAL_DATASET:-}" "${OUT_DIR}/eval_responses.json" "${OUT_DIR}/eval_meta.json" <<'PY'
-import hashlib, json, pathlib, sys, time, urllib.error, urllib.request
-port, tag, n_ctx, threads, gen_tok, repeats, srv_pid, out_p, ds_raw, eval_resp_raw, eval_meta_raw = (
-    int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), int(sys.argv[4]),
-    int(sys.argv[5]), int(sys.argv[6]), int(sys.argv[7]), pathlib.Path(sys.argv[8]),
-    sys.argv[9], pathlib.Path(sys.argv[10]), pathlib.Path(sys.argv[11])
+    python3 - "${PORT}" "${TAG}" "${MODEL_FILE}" "${STAGE_DIR}/bin/ollama" "${OUT_DIR}" "${MU_BENCH_N_CTX:-2048}" "${MU_BENCH_THREADS:-8}" "${MU_BENCH_GEN_TOKENS:-64}" "${MU_BENCH_REPEATS:-3}" "${SRV_PID}" "${OUT_DIR}/raw_exec.json" "${MU_BENCH_EVAL_DATASET:-}" "${OUT_DIR}/eval_responses.json" "${OUT_DIR}/eval_meta.json" <<'PY'
+import hashlib, json, os, pathlib, re, subprocess, sys, time, urllib.error, urllib.request
+port, tag, model_file, ollama_bin, out_dir, n_ctx, threads, gen_tok, repeats, srv_pid, out_p, ds_raw, eval_resp_raw, eval_meta_raw = (
+    int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], pathlib.Path(sys.argv[5]),
+    int(sys.argv[6]), int(sys.argv[7]), int(sys.argv[8]), int(sys.argv[9]), int(sys.argv[10]),
+    pathlib.Path(sys.argv[11]), sys.argv[12], pathlib.Path(sys.argv[13]), pathlib.Path(sys.argv[14])
 )
 base = f"http://127.0.0.1:{port}"
 ready = False
@@ -86,85 +105,164 @@ if not ready:
     out_p.write_text(json.dumps({"exit_code": 1, "stderr": "ollama serve readiness timeout"}), encoding="utf-8")
     sys.exit(0)
 
+def strip_ansi(text):
+    cleaned = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)
+    cleaned = re.sub(r"[\r\x00-\x08\x0b\x0c\x0e-\x1f]", " ", cleaned)
+    return " ".join(cleaned.split())
+
+def sample_tree_rss_mib(root_pid):
+    children = {}
+    proc_stats = {}
+    try:
+        entries = list(pathlib.Path("/proc").iterdir())
+    except Exception:
+        return 0.0
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            txt = (entry / "status").read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+        ppid = None
+        hwm_kb = 0
+        rss_kb = 0
+        for ln in txt.splitlines():
+            if ln.startswith("PPid:"):
+                ppid = int(ln.split()[1])
+            elif ln.startswith("VmHWM:"):
+                hwm_kb = int(ln.split()[1])
+            elif ln.startswith("VmRSS:"):
+                rss_kb = int(ln.split()[1])
+        if ppid is not None:
+            children.setdefault(ppid, []).append(pid)
+        proc_stats[pid] = max(hwm_kb, rss_kb)
+    seen = set()
+    stack = [root_pid]
+    total_kb = 0
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        total_kb += proc_stats.get(cur, 0)
+        stack.extend(children.get(cur, ()))
+    return total_kb / 1024.0
+
+temp_tag = None
+modelfile_path = None
+active_tag = tag
 trials = []
 err = ""
-for _ in range(repeats):
-    req = urllib.request.Request(
-        f"{base}/api/generate",
-        data=json.dumps({
-            "model": tag,
-            "prompt": "Explain RISC-V vector length-agnostic execution on heterogeneous clusters.",
-            "stream": False,
-            "options": {"temperature": 0.0, "seed": 42, "num_ctx": n_ctx, "num_predict": gen_tok, "num_thread": threads},
-        }).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=300) as r:
-            trials.append(json.loads(r.read().decode("utf-8")))
-    except urllib.error.HTTPError as e:
-        err = e.read().decode("utf-8", errors="replace")[:320]
-        break
-    except Exception as e:
-        err = str(e)[:320]
-        break
-
 rss_mib = 0.0
+det = False
+digest = None
+
 try:
-    status_txt = pathlib.Path(f"/proc/{srv_pid}/status").read_text(encoding="utf-8", errors="replace")
-    for ln in status_txt.splitlines():
-        if ln.startswith("VmHWM:"):
-            rss_mib = int(ln.split()[1]) / 1024.0
-except Exception:
-    pass
+    if not active_tag:
+        stem = pathlib.Path(model_file).stem.lower()
+        slug = re.sub(r"[^a-z0-9_.-]+", "-", stem).strip("-") or "local-gguf"
+        temp_tag = f"bench-local:{slug}-{os.getpid()}"
+        modelfile_path = out_dir / "bench.Modelfile"
+        modelfile_path.write_text(f"FROM {model_file}\n", encoding="utf-8")
+        res = subprocess.run(
+            [ollama_bin, "create", temp_tag, "-f", str(modelfile_path)],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        if res.returncode != 0:
+            err = strip_ansi((res.stderr or res.stdout or "").strip())[:320]
+            temp_tag = None
+        else:
+            active_tag = temp_tag
 
-trial_texts = [str(t.get("response") or "") for t in trials]
-det = len(trial_texts) >= 2 and all(x == trial_texts[0] for x in trial_texts) and bool(trial_texts[0])
-digest = hashlib.sha256(trial_texts[0].encode("utf-8")).hexdigest()[:16] if trial_texts and trial_texts[0] else None
-
-if len(trials) == repeats and ds_raw and pathlib.Path(ds_raw).is_file():
-    items = [json.loads(ln) for ln in pathlib.Path(ds_raw).read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
-    responses = []
-    for it in items:
-        out_txt = ""
-        try:
-            chat_req = urllib.request.Request(
-                f"{base}/api/chat",
+    if active_tag and not err:
+        for _ in range(repeats):
+            req = urllib.request.Request(
+                f"{base}/api/generate",
                 data=json.dumps({
-                    "model": tag,
-                    "messages": [{"role": "user", "content": it["prompt"]}],
+                    "model": active_tag,
+                    "prompt": "Explain RISC-V vector length-agnostic execution on heterogeneous clusters.",
                     "stream": False,
-                    "options": {"temperature": 0.0, "seed": 42, "num_ctx": 512, "num_predict": 48, "num_thread": threads},
+                    "think": False,
+                    "options": {"temperature": 0.0, "seed": 42, "num_ctx": n_ctx, "num_predict": gen_tok, "num_thread": threads},
                 }).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(chat_req, timeout=180) as r:
-                body = json.loads(r.read().decode("utf-8"))
-            out_txt = str((body.get("message") or {}).get("content") or "")
-        except Exception:
             try:
-                gen_req = urllib.request.Request(
-                    f"{base}/api/generate",
-                    data=json.dumps({
-                        "model": tag,
-                        "prompt": it["prompt"],
-                        "stream": False,
-                        "options": {"temperature": 0.0, "seed": 42, "num_ctx": 512, "num_predict": 48, "num_thread": threads},
-                    }).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(gen_req, timeout=180) as r:
-                    body = json.loads(r.read().decode("utf-8"))
-                out_txt = str(body.get("response") or "")
-            except Exception:
+                with urllib.request.urlopen(req, timeout=300) as r:
+                    trials.append(json.loads(r.read().decode("utf-8")))
+            except urllib.error.HTTPError as e:
+                err = strip_ansi(e.read().decode("utf-8", errors="replace"))[:320]
+                break
+            except Exception as e:
+                err = strip_ansi(str(e))[:320]
+                break
+
+        trial_texts = [str(t.get("response") or "") for t in trials]
+        det = len(trial_texts) >= 2 and all(x == trial_texts[0] for x in trial_texts) and bool(trial_texts[0])
+        digest = hashlib.sha256(trial_texts[0].encode("utf-8")).hexdigest()[:16] if trial_texts and trial_texts[0] else None
+
+        if len(trials) == repeats and ds_raw and pathlib.Path(ds_raw).is_file():
+            items = [json.loads(ln) for ln in pathlib.Path(ds_raw).read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+            responses = []
+            for it in items:
                 out_txt = ""
-        responses.append({"id": it["id"], "output": out_txt})
-    if responses:
-        eval_resp_raw.write_text(json.dumps(responses, indent=2), encoding="utf-8")
-        eval_meta_raw.write_text(json.dumps({"deterministic": det, "digest": digest or ""}), encoding="utf-8")
+                try:
+                    chat_req = urllib.request.Request(
+                        f"{base}/api/chat",
+                        data=json.dumps({
+                            "model": active_tag,
+                            "messages": [{"role": "user", "content": it["prompt"]}],
+                            "stream": False,
+                            "think": False,
+                            "options": {"temperature": 0.0, "seed": 42, "num_ctx": 512, "num_predict": 48, "num_thread": threads},
+                        }).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(chat_req, timeout=180) as r:
+                        body = json.loads(r.read().decode("utf-8"))
+                    out_txt = str((body.get("message") or {}).get("content") or "")
+                except Exception:
+                    try:
+                        gen_req = urllib.request.Request(
+                            f"{base}/api/generate",
+                            data=json.dumps({
+                                "model": active_tag,
+                                "prompt": it["prompt"],
+                                "stream": False,
+                                "think": False,
+                                "options": {"temperature": 0.0, "seed": 42, "num_ctx": 512, "num_predict": 48, "num_thread": threads},
+                            }).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(gen_req, timeout=180) as r:
+                            body = json.loads(r.read().decode("utf-8"))
+                        out_txt = str(body.get("response") or "")
+                    except Exception:
+                        out_txt = ""
+                responses.append({"id": it["id"], "output": out_txt})
+            if responses:
+                eval_resp_raw.write_text(json.dumps(responses, indent=2), encoding="utf-8")
+                eval_meta_raw.write_text(json.dumps({"deterministic": det, "digest": digest or ""}), encoding="utf-8")
+
+    rss_mib = sample_tree_rss_mib(srv_pid)
+finally:
+    if temp_tag:
+        try:
+            subprocess.run([ollama_bin, "rm", temp_tag], capture_output=True, timeout=30)
+        except Exception:
+            pass
+    if modelfile_path and modelfile_path.exists():
+        try:
+            modelfile_path.unlink()
+        except Exception:
+            pass
 
 out_p.write_text(json.dumps({"exit_code": 0 if len(trials) == repeats else 1, "trials": trials, "peak_rss_mib": rss_mib, "deterministic": det, "greedy_token_digest": digest, "stderr": err}, indent=2), encoding="utf-8")
 PY
@@ -199,7 +297,12 @@ trials = raw.get("trials") or []
 err = raw.get("stderr", "")
 if raw.get("exit_code", 1) != 0 or not trials:
     lower = err.lower()
-    st = "unsupported_arch" if ("unknown" in lower or "unsupported" in lower or "missing tensor" in lower) else "runtime_error"
+    if "quant" in lower or "ggml_type" in lower:
+        st = "unsupported_quant"
+    elif "unknown" in lower or "unsupported" in lower or "missing tensor" in lower:
+        st = "unsupported_arch"
+    else:
+        st = "runtime_error"
     out_p.write_text(json.dumps({"status": st, "diagnostic": err[:320] or "ollama execution failed"}), encoding="utf-8")
     sys.exit(0)
 

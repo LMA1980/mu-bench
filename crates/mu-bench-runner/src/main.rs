@@ -56,6 +56,8 @@ enum Commands {
         #[arg(long)]
         skip_build: bool,
         #[arg(long)]
+        merge: bool,
+        #[arg(long)]
         publish_s3: bool,
     },
     /// Score captured 5-pillar evaluation responses into `VerificationMetrics` JSON.
@@ -121,6 +123,7 @@ fn main() -> Result<()> {
             resume,
             refresh_missing_accuracy,
             skip_build,
+            merge,
             publish_s3,
         } => {
             let bid = batch_id.unwrap_or_else(|| Utc::now().format("%Y-%m").to_string());
@@ -135,6 +138,7 @@ fn main() -> Result<()> {
                 resume,
                 refresh_missing_accuracy,
                 skip_build,
+                merge,
                 publish_s3,
             };
             let report = orchestrator::run_campaign(&opts)?;

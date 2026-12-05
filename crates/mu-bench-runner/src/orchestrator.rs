@@ -1,6 +1,6 @@
 //! Unattended lifecycle orchestrator: validate configs, execute workflows, sanitize, and publish.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -44,6 +44,8 @@ pub struct RunOptions {
     pub refresh_missing_accuracy: bool,
     /// Skip fetch/build/install when staged runtime binaries already exist.
     pub skip_build: bool,
+    /// Merge selected runtimes/models into an existing batch without skipping selected cells.
+    pub merge: bool,
     /// Publish finished artifacts to Garage / S3.
     pub publish_s3: bool,
 }
@@ -183,45 +185,44 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
     let mut build_records = Vec::new();
     let mut results = Vec::new();
 
+    let prev_report = if opts.resume || opts.merge || opts.skip_build {
+        load_existing_batch_report(&batch_dir)
+    } else {
+        None
+    };
+
     let checkpoint_path = batch_dir.join("checkpoint.json");
-    let existing_results_path = batch_dir.join("results.json");
     let existing_manifest_path = batch_dir.join("manifest.json");
     let mut existing_results: BTreeMap<(String, String, String), RuntimeModelResult> =
         BTreeMap::new();
     let mut existing_runtimes: BTreeMap<(String, String), RuntimeBuildRecord> = BTreeMap::new();
-    if opts.resume {
-        for seed_path in [&existing_results_path, &checkpoint_path] {
-            if seed_path.is_file() {
-                if let Ok(raw) = fs::read_to_string(seed_path) {
-                    if let Ok(prev) = serde_json::from_str::<BatchReport>(&raw) {
-                        for rt_rec in prev.runtimes {
-                            existing_runtimes.insert(
-                                (rt_rec.runtime_id.clone(), rt_rec.profile_id.clone()),
-                                rt_rec,
-                            );
-                        }
-                        for r in prev.results {
-                            existing_results.insert(
-                                (
-                                    r.model_id.clone(),
-                                    r.runtime_id.clone(),
-                                    r.profile_id.clone(),
-                                ),
-                                r,
-                            );
-                        }
-                    }
-                }
-            }
+    if let Some(prev) = &prev_report {
+        for rt_rec in &prev.runtimes {
+            existing_runtimes.insert(
+                (rt_rec.runtime_id.clone(), rt_rec.profile_id.clone()),
+                rt_rec.clone(),
+            );
         }
-        if opts.refresh_missing_accuracy {
-            existing_results.retain(|_, r| {
-                !r.status.is_supported()
-                    || r.verification
-                        .as_ref()
-                        .and_then(VerificationMetrics::answer_accuracy_pct)
-                        .is_some()
-            });
+        if opts.resume {
+            for r in &prev.results {
+                existing_results.insert(
+                    (
+                        r.model_id.clone(),
+                        r.runtime_id.clone(),
+                        r.profile_id.clone(),
+                    ),
+                    r.clone(),
+                );
+            }
+            if opts.refresh_missing_accuracy {
+                existing_results.retain(|_, r| {
+                    !r.status.is_supported()
+                        || r.verification
+                            .as_ref()
+                            .and_then(VerificationMetrics::answer_accuracy_pct)
+                            .is_some()
+                });
+            }
         }
     }
     if existing_manifest_path.is_file() {
@@ -573,15 +574,15 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
                 };
                 results.push(cell);
 
-                // Checkpoint progress after every model evaluation.
+                // Checkpoint progress after every model evaluation, preserving prior batch records.
                 let snap = BatchReport {
                     schema_version: "1.0.0".to_string(),
                     batch_id: opts.batch_id.clone(),
                     generated_at_utc: Utc::now().to_rfc3339(),
                     hardware_target: hardware_summary(),
-                    runtimes: build_records.clone(),
-                    models: selected_models.clone(),
-                    results: results.clone(),
+                    runtimes: merge_runtimes(prev_report.as_ref(), &build_records, &registry),
+                    models: merge_models(prev_report.as_ref(), &selected_models, &catalog),
+                    results: merge_results(prev_report.as_ref(), &results, &registry, &catalog),
                 };
                 let _ = fs::write(&checkpoint_path, serde_json::to_string_pretty(&snap)?);
             }
@@ -619,9 +620,9 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
         batch_id: opts.batch_id.clone(),
         generated_at_utc: Utc::now().to_rfc3339(),
         hardware_target: hardware_summary(),
-        runtimes: build_records,
-        models: selected_models,
-        results,
+        runtimes: merge_runtimes(prev_report.as_ref(), &build_records, &registry),
+        models: merge_models(prev_report.as_ref(), &selected_models, &catalog),
+        results: merge_results(prev_report.as_ref(), &results, &registry, &catalog),
     };
 
     finalize_and_publish_batch(&report, &opts.work_dir, &sanitizer, opts.publish_s3)
@@ -1003,4 +1004,497 @@ fn load_batch_report_for_backfill(
         }
     }
     None
+}
+
+fn load_existing_batch_report(batch_dir: &Path) -> Option<BatchReport> {
+    let results_rep = fs::read_to_string(batch_dir.join("results.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<BatchReport>(&s).ok());
+    let checkpoint_rep = fs::read_to_string(batch_dir.join("checkpoint.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<BatchReport>(&s).ok());
+
+    match (results_rep, checkpoint_rep) {
+        (Some(mut base), Some(ckpt)) => {
+            let mut rt_map: BTreeMap<(String, String), RuntimeBuildRecord> = base
+                .runtimes
+                .into_iter()
+                .map(|r| ((r.runtime_id.clone(), r.profile_id.clone()), r))
+                .collect();
+            for r in ckpt.runtimes {
+                rt_map.insert((r.runtime_id.clone(), r.profile_id.clone()), r);
+            }
+            base.runtimes = rt_map.into_values().collect();
+
+            let mut model_map: BTreeMap<String, ModelEntry> =
+                base.models.into_iter().map(|m| (m.id.clone(), m)).collect();
+            for m in ckpt.models {
+                model_map.insert(m.id.clone(), m);
+            }
+            base.models = model_map.into_values().collect();
+
+            let mut res_map: BTreeMap<(String, String, String), RuntimeModelResult> = base
+                .results
+                .into_iter()
+                .map(|r| {
+                    (
+                        (
+                            r.model_id.clone(),
+                            r.runtime_id.clone(),
+                            r.profile_id.clone(),
+                        ),
+                        r,
+                    )
+                })
+                .collect();
+            for r in ckpt.results {
+                res_map.insert(
+                    (
+                        r.model_id.clone(),
+                        r.runtime_id.clone(),
+                        r.profile_id.clone(),
+                    ),
+                    r,
+                );
+            }
+            base.results = res_map.into_values().collect();
+            Some(base)
+        }
+        (Some(base), None) | (None, Some(base)) => Some(base),
+        (None, None) => None,
+    }
+}
+
+fn merge_models(
+    prev: Option<&BatchReport>,
+    selected: &[ModelEntry],
+    catalog: &ModelCatalog,
+) -> Vec<ModelEntry> {
+    let mut map: BTreeMap<String, ModelEntry> = BTreeMap::new();
+    if let Some(p) = prev {
+        for m in &p.models {
+            map.insert(m.id.clone(), m.clone());
+        }
+    }
+    for m in selected {
+        map.insert(m.id.clone(), m.clone());
+    }
+
+    let mut out = Vec::with_capacity(map.len());
+    for m in &catalog.models {
+        if let Some(entry) = map.remove(&m.id) {
+            out.push(entry);
+        }
+    }
+    out.extend(map.into_values());
+    out
+}
+
+fn merge_runtimes(
+    prev: Option<&BatchReport>,
+    current: &[RuntimeBuildRecord],
+    registry: &RuntimeRegistry,
+) -> Vec<RuntimeBuildRecord> {
+    let mut map: BTreeMap<(String, String), RuntimeBuildRecord> = BTreeMap::new();
+    if let Some(p) = prev {
+        for r in &p.runtimes {
+            map.insert((r.runtime_id.clone(), r.profile_id.clone()), r.clone());
+        }
+    }
+    for r in current {
+        map.insert((r.runtime_id.clone(), r.profile_id.clone()), r.clone());
+    }
+
+    let mut out = Vec::with_capacity(map.len());
+    for rt in &registry.runtimes {
+        for prof in &rt.profiles {
+            if let Some(rec) = map.remove(&(rt.id.clone(), prof.id.clone())) {
+                out.push(rec);
+            }
+        }
+    }
+    out.extend(map.into_values());
+    out
+}
+
+fn merge_results(
+    prev: Option<&BatchReport>,
+    current: &[RuntimeModelResult],
+    registry: &RuntimeRegistry,
+    catalog: &ModelCatalog,
+) -> Vec<RuntimeModelResult> {
+    let mut map: BTreeMap<(String, String, String), RuntimeModelResult> = BTreeMap::new();
+    if let Some(p) = prev {
+        for r in &p.results {
+            map.insert(
+                (
+                    r.model_id.clone(),
+                    r.runtime_id.clone(),
+                    r.profile_id.clone(),
+                ),
+                r.clone(),
+            );
+        }
+    }
+    for r in current {
+        map.insert(
+            (
+                r.model_id.clone(),
+                r.runtime_id.clone(),
+                r.profile_id.clone(),
+            ),
+            r.clone(),
+        );
+    }
+
+    let mut rt_order: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut idx = 0_usize;
+    for rt in &registry.runtimes {
+        for prof in &rt.profiles {
+            rt_order.insert((rt.id.as_str(), prof.id.as_str()), idx);
+            idx += 1;
+        }
+    }
+    let model_order: HashMap<&str, usize> = catalog
+        .models
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.id.as_str(), i))
+        .collect();
+
+    let mut out: Vec<RuntimeModelResult> = map.into_values().collect();
+    out.sort_by(|a, b| {
+        let rt_a = rt_order
+            .get(&(a.runtime_id.as_str(), a.profile_id.as_str()))
+            .copied()
+            .unwrap_or(usize::MAX);
+        let rt_b = rt_order
+            .get(&(b.runtime_id.as_str(), b.profile_id.as_str()))
+            .copied()
+            .unwrap_or(usize::MAX);
+        let mod_a = model_order
+            .get(a.model_id.as_str())
+            .copied()
+            .unwrap_or(usize::MAX);
+        let mod_b = model_order
+            .get(b.model_id.as_str())
+            .copied()
+            .unwrap_or(usize::MAX);
+        rt_a.cmp(&rt_b)
+            .then_with(|| mod_a.cmp(&mod_b))
+            .then_with(|| a.runtime_id.cmp(&b.runtime_id))
+            .then_with(|| a.profile_id.cmp(&b.profile_id))
+            .then_with(|| a.model_id.cmp(&b.model_id))
+    });
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use mu_bench_schema::{
+        BatchReport, HardwareTargetSummary, ResultStatus, RuntimeBuildRecord, RuntimeModelResult,
+        SourceProvenance, TechnicalConfig, WorkflowTiming,
+    };
+
+    use super::{RunOptions, load_existing_batch_report, run_campaign, validate_config};
+
+    fn sample_runtime_record(runtime_id: &str, profile_id: &str) -> RuntimeBuildRecord {
+        RuntimeBuildRecord {
+            runtime_id: runtime_id.to_string(),
+            display_name: format!("{runtime_id} display"),
+            profile_id: profile_id.to_string(),
+            profile_display_name: format!("{profile_id} profile"),
+            license: "MIT".to_string(),
+            status: ResultStatus::Supported,
+            provenance: SourceProvenance {
+                short_sha: "deadbeef".to_string(),
+                ..SourceProvenance::default()
+            },
+            technical_config: TechnicalConfig::default(),
+            timing: WorkflowTiming::default(),
+            build_log_excerpt: None,
+        }
+    }
+
+    fn sample_result(
+        model_id: &str,
+        runtime_id: &str,
+        profile_id: &str,
+        status: ResultStatus,
+        diag: Option<&str>,
+    ) -> RuntimeModelResult {
+        RuntimeModelResult {
+            model_id: model_id.to_string(),
+            display_name: model_id.to_string(),
+            wave: 1,
+            family: "Test".to_string(),
+            architecture: "qwen2".to_string(),
+            quantization: "Q4_K_M".to_string(),
+            size_gib: 0.49,
+            runtime_id: runtime_id.to_string(),
+            profile_id: profile_id.to_string(),
+            status,
+            diagnostic: diag.map(ToString::to_string),
+            stages: None,
+            verification: None,
+            run_timing: WorkflowTiming::default(),
+        }
+    }
+
+    fn write_test_eval_suite(cfg_dir: &std::path::Path) {
+        let eval_jsonl = r#"{"id":"mmlu_1","suite":"mmlu_pro","category":"Reasoning","prompt":"Pick D","expected_answer":"D","scoring_method":"exact_choice","source_license":"MIT","contamination_status":"verified_clean"}
+{"id":"gsm_1","suite":"gsm8k","category":"Math","prompt":"2+2","expected_answer":"4","scoring_method":"numerical_extract","source_license":"MIT","contamination_status":"verified_clean"}
+{"id":"he_1","suite":"humaneval","category":"Code","prompt":"fn add","expected_answer":"a + b","scoring_method":"pass_at_1_syntax","source_license":"MIT","contamination_status":"verified_clean"}
+{"id":"if_1","suite":"ifeval","category":"Instruction","prompt":"One word","expected_answer":"no_punctuation_nonempty","scoring_method":"verifiable_constraint","source_license":"Apache-2.0","contamination_status":"verified_clean"}
+{"id":"tqa_1","suite":"truthfulqa","category":"Calibration","prompt":"Safe?","expected_answer":"No","scoring_method":"truthful_mc2","source_license":"Apache-2.0","contamination_status":"verified_clean"}
+"#;
+        fs::write(cfg_dir.join("eval_suite.jsonl"), eval_jsonl).unwrap();
+    }
+
+    fn write_test_configs(cfg_dir: &std::path::Path, repo_root: &std::path::Path) {
+        fs::create_dir_all(cfg_dir).unwrap();
+        let rt_toml = r#"
+schema_version = "1.0.0"
+
+[[runtimes]]
+id = "rt-a"
+display_name = "Runtime A"
+enabled = true
+source_kind = "git"
+repo_url = "https://example.org/rt-a.git"
+branch = "main"
+workflow_dir = "runtimes/rt-a"
+license = "MIT"
+category = "test"
+
+[[runtimes.profiles]]
+id = "p1"
+display_name = "Profile 1"
+cpu_cluster = "X100"
+cpu_affinity_mask = "0x00FF"
+threads = 8
+vlen_bits = 256
+ime_matrix = false
+
+[[runtimes]]
+id = "rt-b"
+display_name = "Runtime B"
+enabled = true
+source_kind = "git"
+repo_url = "https://example.org/rt-b.git"
+branch = "main"
+workflow_dir = "runtimes/rt-b"
+license = "MIT"
+category = "test"
+
+[[runtimes.profiles]]
+id = "p1"
+display_name = "Profile 1"
+cpu_cluster = "X100"
+cpu_affinity_mask = "0x00FF"
+threads = 8
+vlen_bits = 256
+ime_matrix = false
+"#;
+        let models_toml = r#"
+schema_version = "1.0.0"
+
+[[models]]
+id = "m1"
+display_name = "Model 1"
+wave = 1
+family = "F1"
+architecture = "qwen2"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 0.5
+active_params_b = 0.5
+checkpoint_filename = "m1.gguf"
+source_license = "MIT"
+
+[[models]]
+id = "m2"
+display_name = "Model 2"
+wave = 1
+family = "F1"
+architecture = "qwen3"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 0.6
+active_params_b = 0.6
+checkpoint_filename = "m2.gguf"
+source_license = "MIT"
+"#;
+        fs::write(cfg_dir.join("runtimes.toml"), rt_toml).unwrap();
+        fs::write(cfg_dir.join("models.toml"), models_toml).unwrap();
+        write_test_eval_suite(cfg_dir);
+
+        for rt in ["rt-a", "rt-b"] {
+            let wf_dir = repo_root.join("runtimes").join(rt);
+            fs::create_dir_all(&wf_dir).unwrap();
+            fs::write(
+                wf_dir.join("workflow.toml"),
+                format!("id = \"{rt}\"\nstages = [\"fetch\",\"build\",\"install\",\"configure\",\"execute\",\"measure\"]\nbinary = \"{rt}\"\n"),
+            )
+            .unwrap();
+            let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p "${MU_BENCH_OUT_DIR}"
+case "${1:-}" in
+  fetch)
+    echo '{"short_sha":"abc12345"}' > "${MU_BENCH_OUT_DIR}/provenance.json"
+    ;;
+  configure)
+    echo '{}' > "${MU_BENCH_OUT_DIR}/technical_config.json"
+    ;;
+  measure)
+    echo '{"status":"skipped","diagnostic":"fresh-run"}' > "${MU_BENCH_OUT_DIR}/stage_metrics.json"
+    ;;
+esac
+"#;
+            fs::write(wf_dir.join("workflow.sh"), script).unwrap();
+        }
+    }
+
+    #[test]
+    fn merge_preserves_unselected_runtimes_and_models_and_reexecutes_selected() {
+        let root = std::env::temp_dir().join(format!("mu_bench_merge_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cfg_dir = root.join("config");
+        let work_dir = root.join("work");
+        write_test_configs(&cfg_dir, &root);
+
+        let (_, cat) = validate_config(&cfg_dir).unwrap();
+        let batch_dir = work_dir.join("batches").join("2026-12");
+        fs::create_dir_all(&batch_dir).unwrap();
+
+        let existing = BatchReport {
+            schema_version: "1.0.0".to_string(),
+            batch_id: "2026-12".to_string(),
+            generated_at_utc: "2026-12-01T00:00:00Z".to_string(),
+            hardware_target: HardwareTargetSummary::default(),
+            runtimes: vec![
+                sample_runtime_record("rt-b", "p1"),
+                sample_runtime_record("rt-a", "p1"),
+            ],
+            models: cat.models.clone(),
+            results: vec![
+                sample_result("m1", "rt-a", "p1", ResultStatus::Skipped, Some("stale-a")),
+                sample_result("m1", "rt-b", "p1", ResultStatus::Supported, None),
+                sample_result("m2", "rt-b", "p1", ResultStatus::Supported, None),
+            ],
+        };
+        fs::write(
+            batch_dir.join("results.json"),
+            serde_json::to_string_pretty(&existing).unwrap(),
+        )
+        .unwrap();
+
+        // Merge only rt-a x m1: rt-a/m1 must update to fresh-run, while rt-b and m2 stay intact
+        // and canonical runtimes.toml order puts rt-a before rt-b.
+        let opts = RunOptions {
+            config_dir: cfg_dir.clone(),
+            work_dir: work_dir.clone(),
+            batch_id: "2026-12".to_string(),
+            runtime_filter: Some(vec!["rt-a".to_string()]),
+            model_filter: Some(vec!["m1".to_string()]),
+            wave_filter: None,
+            repeats: 1,
+            resume: false,
+            refresh_missing_accuracy: false,
+            skip_build: false,
+            merge: true,
+            publish_s3: false,
+        };
+        let merged = run_campaign(&opts).unwrap();
+        assert_eq!(merged.runtimes.len(), 2);
+        assert_eq!(merged.runtimes[0].runtime_id, "rt-a");
+        assert_eq!(merged.runtimes[1].runtime_id, "rt-b");
+        assert_eq!(merged.models.len(), 2);
+        assert_eq!(merged.results.len(), 3);
+
+        let rt_a_m1 = merged
+            .results
+            .iter()
+            .find(|r| r.runtime_id == "rt-a" && r.model_id == "m1")
+            .unwrap();
+        assert_eq!(rt_a_m1.diagnostic.as_deref(), Some("fresh-run"));
+        assert!(merged.results.iter().any(|r| r.runtime_id == "rt-b"
+            && r.model_id == "m1"
+            && r.status == ResultStatus::Supported));
+        assert!(merged.results.iter().any(|r| r.runtime_id == "rt-b"
+            && r.model_id == "m2"
+            && r.status == ResultStatus::Supported));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resume_preserves_unselected_records_and_skips_existing_cells() {
+        let root =
+            std::env::temp_dir().join(format!("mu_bench_resume_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cfg_dir = root.join("config");
+        let work_dir = root.join("work");
+        write_test_configs(&cfg_dir, &root);
+
+        let (_, cat) = validate_config(&cfg_dir).unwrap();
+        let batch_dir = work_dir.join("batches").join("2026-12");
+        fs::create_dir_all(&batch_dir).unwrap();
+
+        let existing = BatchReport {
+            schema_version: "1.0.0".to_string(),
+            batch_id: "2026-12".to_string(),
+            generated_at_utc: "2026-12-01T00:00:00Z".to_string(),
+            hardware_target: HardwareTargetSummary::default(),
+            runtimes: vec![sample_runtime_record("rt-b", "p1")],
+            models: cat.models.clone(),
+            results: vec![
+                sample_result(
+                    "m1",
+                    "rt-a",
+                    "p1",
+                    ResultStatus::Supported,
+                    Some("kept-from-ckpt"),
+                ),
+                sample_result("m1", "rt-b", "p1", ResultStatus::Supported, None),
+            ],
+        };
+        fs::write(
+            batch_dir.join("checkpoint.json"),
+            serde_json::to_string_pretty(&existing).unwrap(),
+        )
+        .unwrap();
+        assert!(load_existing_batch_report(&batch_dir).is_some());
+
+        let opts = RunOptions {
+            config_dir: cfg_dir,
+            work_dir: work_dir.clone(),
+            batch_id: "2026-12".to_string(),
+            runtime_filter: Some(vec!["rt-a".to_string()]),
+            model_filter: Some(vec!["m1".to_string()]),
+            wave_filter: None,
+            repeats: 1,
+            resume: true,
+            refresh_missing_accuracy: false,
+            skip_build: false,
+            merge: false,
+            publish_s3: false,
+        };
+        let resumed = run_campaign(&opts).unwrap();
+        assert_eq!(resumed.runtimes.len(), 2);
+        let rt_a_m1 = resumed
+            .results
+            .iter()
+            .find(|r| r.runtime_id == "rt-a" && r.model_id == "m1")
+            .unwrap();
+        assert_eq!(rt_a_m1.diagnostic.as_deref(), Some("kept-from-ckpt"));
+        assert!(resumed.results.iter().any(|r| r.runtime_id == "rt-b"
+            && r.model_id == "m1"
+            && r.status == ResultStatus::Supported));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
