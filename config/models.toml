@@ -1,0 +1,1073 @@
+schema_version = "1.0.0"
+
+[[models]]
+id = "llama4:scout-109b"
+display_name = "Llama-4-Scout-17B-16E (109B)"
+wave = 1
+family = "Meta Llama 4"
+architecture = "llama4"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 0.00
+active_params_b = 17.000
+checkpoint_filename = "llama4-scout-109b.gguf"
+upstream_hf_repo = ""
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+structural_unsupported_reason = "109B MoE Q4_K_M (~65 GiB) exceeds SpacemiT K3 32 GiB physical LPDDR5 and 28 GiB bounded RLIMIT_MEMLOCK ceiling"
+
+[[models]]
+id = "prompt-guard-86m"
+display_name = "Meta Prompt-Guard-86M (DeBERTa-v3)"
+wave = 1
+family = "Security & Guardrails"
+architecture = "deberta-v3"
+quantization = "F16"
+format = "GGUF"
+size_gib = 0.00
+active_params_b = 0.086
+checkpoint_filename = "prompt-guard-86m.gguf"
+upstream_hf_repo = ""
+source_license = "Upstream"
+modality = "encoder"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+structural_unsupported_reason = "Disentangled relative-attention sequence classification head without causal token-generation GGUF graph"
+
+[[models]]
+id = "ibm-granite-ttm-r2"
+display_name = "IBM Granite-TinyTimeMixers-R2"
+wave = 1
+family = "Machine-Models (Time-Series)"
+architecture = "tinytimemixer"
+quantization = "F32"
+format = "SafeTensors"
+size_gib = 0.00
+active_params_b = 1.000
+checkpoint_filename = "ibm-granite-ttm-r2.safetensors"
+upstream_hf_repo = ""
+source_license = "Upstream"
+modality = "numerical_tensor"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+structural_unsupported_reason = "Multivariate float32 time-series MLP-Mixer SafeTensors checkpoint; requires numerical tensor ingestion (not causal LLM GGUF)"
+
+[[models]]
+id = "prior-labs-tabpfn-v2"
+display_name = "Prior-Labs TabPFN-v2"
+wave = 1
+family = "Machine-Models (Tabular ICL)"
+architecture = "tabpfn-v2"
+quantization = "F32"
+format = "SafeTensors"
+size_gib = 0.00
+active_params_b = 1.000
+checkpoint_filename = "prior-labs-tabpfn-v2.safetensors"
+upstream_hf_repo = ""
+source_license = "Upstream"
+modality = "numerical_tensor"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+structural_unsupported_reason = "Two-axis sample/feature tabular Prior-Data Fitted Network checkpoint; not supported by causal text GGUF runtimes"
+
+[[models]]
+id = "qwen2.5:0.5b"
+display_name = "Qwen2.5-0.5B-Instruct"
+wave = 1
+family = "Alibaba Qwen 2.5"
+architecture = "qwen2"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 0.37
+active_params_b = 0.500
+checkpoint_filename = "qwen2.5-0.5b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "qwen2.5:0.5b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "qwen2.5-coder:0.5b"
+display_name = "Qwen2.5-Coder-0.5B-Instruct"
+wave = 1
+family = "Alibaba Qwen 2.5"
+architecture = "qwen2"
+quantization = "Q8_0"
+format = "GGUF"
+size_gib = 0.37
+active_params_b = 0.500
+checkpoint_filename = "qwen2.5-coder-0.5b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "qwen2.5-coder:0.5b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "qwen3:0.6b"
+display_name = "Qwen3-0.6B"
+wave = 1
+family = "Alibaba Qwen 3"
+architecture = "qwen3"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 0.49
+active_params_b = 0.600
+checkpoint_filename = "qwen3-0.6b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "qwen3:0.6b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "lfm2.5-thinking:latest"
+display_name = "LiquidAI LFM2.5-Thinking-1.2B"
+wave = 1
+family = "LiquidAI LFM2 Hybrid"
+architecture = "lfm2"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 0.68
+active_params_b = 1.200
+checkpoint_filename = "lfm2.5-thinking-latest.gguf"
+upstream_hf_repo = ""
+ollama_tag = "lfm2.5-thinking:latest"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "tev1:0.8b"
+display_name = "TEv1-0.8B Decision SLM"
+wave = 1
+family = "Decision & Routing SLMs"
+architecture = "qwen3"
+quantization = "Q8_0"
+format = "GGUF"
+size_gib = 0.76
+active_params_b = 0.800
+checkpoint_filename = "tev1-0.8b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "tev1:0.8b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "gemma3:1b"
+display_name = "Gemma-3-1B-IT"
+wave = 1
+family = "Google Gemma 3"
+architecture = "gemma3"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 0.75
+active_params_b = 1.000
+checkpoint_filename = "gemma3-1b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "gemma3:1b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "qwen2.5-coder:1.5b"
+display_name = "Qwen2.5-Coder-1.5B-Instruct"
+wave = 1
+family = "Alibaba Qwen 2.5"
+architecture = "qwen2"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 0.92
+active_params_b = 1.500
+checkpoint_filename = "qwen2.5-coder-1.5b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "qwen2.5-coder:1.5b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "qwen2.5-0.5b-pure-q8_0"
+display_name = "Qwen2.5-0.5B-Instruct (Pure `Q8_0`)"
+wave = 1
+family = "Alibaba Qwen 2.5"
+architecture = "qwen2"
+quantization = "Q8_0 (pure)"
+format = "GGUF"
+size_gib = 0.49
+active_params_b = 0.500
+checkpoint_filename = "qwen2.5-0.5b-pure-q8_0.gguf"
+upstream_hf_repo = ""
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "llama3.2:1b"
+display_name = "Llama-3.2-1B-Instruct"
+wave = 2
+family = "Meta Llama 3.2"
+architecture = "llama"
+quantization = "Q8_0"
+format = "GGUF"
+size_gib = 1.23
+active_params_b = 1.000
+checkpoint_filename = "llama3.2-1b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "llama3.2:1b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "deepseek-r1:1.5b"
+display_name = "DeepSeek-R1-Distill-Qwen-1.5B"
+wave = 2
+family = "DeepSeek Reasoning"
+architecture = "qwen2"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 1.04
+active_params_b = 1.500
+checkpoint_filename = "deepseek-r1-1.5b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "deepseek-r1:1.5b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "llama-guard3:1b"
+display_name = "Llama-Guard-3-1B"
+wave = 2
+family = "Security & Guardrails"
+architecture = "llama"
+quantization = "Q8_0"
+format = "GGUF"
+size_gib = 1.49
+active_params_b = 1.000
+checkpoint_filename = "llama-guard3-1b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "llama-guard3:1b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "gemma2:2b"
+display_name = "Gemma-2-2B-IT"
+wave = 2
+family = "Google Gemma 2"
+architecture = "gemma2"
+quantization = "Q4_0"
+format = "GGUF"
+size_gib = 1.52
+active_params_b = 2.000
+checkpoint_filename = "gemma2-2b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "gemma2:2b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "shieldgemma:2b"
+display_name = "ShieldGemma-2B"
+wave = 2
+family = "Security & Guardrails"
+architecture = "gemma2"
+quantization = "Q4_0"
+format = "GGUF"
+size_gib = 1.59
+active_params_b = 2.000
+checkpoint_filename = "shieldgemma-2b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "shieldgemma:2b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "bitnet-b1.58-2b-4t-i2_s"
+display_name = "BitNet-b1.58-2B-4T (`i2_s`)"
+wave = 2
+family = "Microsoft BitNet 1.58-bit"
+architecture = "bitnet-b1.58"
+quantization = "i2_s"
+format = "GGUF"
+size_gib = 1.11
+active_params_b = 2.000
+checkpoint_filename = "bitnet-b1.58-2b-4t-i2_s.gguf"
+upstream_hf_repo = ""
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "bitnet-b1.58-2b-4t-tq2_0"
+display_name = "BitNet-b1.58-2B-4T (`TQ2_0`)"
+wave = 2
+family = "Microsoft BitNet 1.58-bit"
+architecture = "bitnet-b1.58"
+quantization = "TQ2_0"
+format = "GGUF"
+size_gib = 1.12
+active_params_b = 2.000
+checkpoint_filename = "bitnet-2b4t-tq2_0.gguf"
+upstream_hf_repo = "Synapticode/bitnet-b1.58-2B-4T-tq2_0-gguf"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "rwkv7-1.5b-world"
+display_name = "RWKV-7-World-1.5B (`Q8_0`)"
+wave = 2
+family = "Linear-Time Recurrent (RWKV-7)"
+architecture = "rwkv7"
+quantization = "Q8_0"
+format = "GGUF"
+size_gib = 1.81
+active_params_b = 1.500
+checkpoint_filename = "rwkv7-1.5B-world-bf16-q8_0.gguf"
+upstream_hf_repo = "Mungert/rwkv7-1.5B-world-GGUF"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "llama3.2-1b-pure-q8_0"
+display_name = "Llama-3.2-1B-Instruct (Pure `Q8_0`)"
+wave = 2
+family = "Meta Llama 3.2"
+architecture = "llama"
+quantization = "Q8_0 (pure)"
+format = "GGUF"
+size_gib = 1.23
+active_params_b = 1.000
+checkpoint_filename = "llama3.2-1b-pure-q8_0.gguf"
+upstream_hf_repo = ""
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "mamba-2.8b-hf"
+display_name = "Mamba-2.8B-HF (`Q8_0`)"
+wave = 3
+family = "Linear-Time SSM (Mamba)"
+architecture = "mamba"
+quantization = "Q8_0"
+format = "GGUF"
+size_gib = 3.08
+active_params_b = 2.800
+checkpoint_filename = "mamba-2.8b-hf-Q8_0.gguf"
+upstream_hf_repo = "bartowski/mamba-2.8b-hf-GGUF"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "qwen2.5-coder:3b"
+display_name = "Qwen2.5-Coder-3B-Instruct"
+wave = 3
+family = "Alibaba Qwen 2.5"
+architecture = "qwen2"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 1.80
+active_params_b = 3.000
+checkpoint_filename = "qwen2.5-coder-3b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "qwen2.5-coder:3b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "llama3.2:3b"
+display_name = "Llama-3.2-3B-Instruct"
+wave = 3
+family = "Meta Llama 3.2"
+architecture = "llama"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 1.88
+active_params_b = 3.000
+checkpoint_filename = "llama3.2-3b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "llama3.2:3b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "phi3.5:3.8b"
+display_name = "Phi-3.5-mini-instruct (3.8B)"
+wave = 3
+family = "Microsoft Phi-3"
+architecture = "phi3"
+quantization = "Q4_0"
+format = "GGUF"
+size_gib = 2.03
+active_params_b = 3.800
+checkpoint_filename = "phi3.5-3.8b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "phi3.5:3.8b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "phi4-mini:3.8b"
+display_name = "Phi-4-mini-instruct (3.8B)"
+wave = 3
+family = "Microsoft Phi-4"
+architecture = "phi3"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 2.32
+active_params_b = 3.800
+checkpoint_filename = "phi4-mini-3.8b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "phi4-mini:3.8b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "gemma3:4b"
+display_name = "Gemma-3-4B-IT"
+wave = 3
+family = "Google Gemma 3"
+architecture = "gemma3"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 2.33
+active_params_b = 4.000
+checkpoint_filename = "gemma3-4b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "gemma3:4b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "qwen3:4b"
+display_name = "Qwen3-4B"
+wave = 3
+family = "Alibaba Qwen 3"
+architecture = "qwen3"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 2.33
+active_params_b = 4.000
+checkpoint_filename = "qwen3-4b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "qwen3:4b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "dory1.0-4b"
+display_name = "NVIDIA Nemotron-Labs Dory1.0-4B (`Q5_K_M`)"
+wave = 3
+family = "NVIDIA Dory Looped-Recurrent"
+architecture = "dory"
+quantization = "Q5_K_M"
+format = "GGUF"
+size_gib = 3.42
+active_params_b = 4.000
+checkpoint_filename = "NVIDIA-Nemotron-Labs-Dory1.0-4B-Q5_K_M.gguf"
+upstream_hf_repo = "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-GGUF"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "llama3.2-3b-pure-q8_0"
+display_name = "Llama-3.2-3B-Instruct (Pure `Q8_0`)"
+wave = 3
+family = "Meta Llama 3.2"
+architecture = "llama"
+quantization = "Q8_0 (pure)"
+format = "GGUF"
+size_gib = 3.19
+active_params_b = 3.000
+checkpoint_filename = "llama3.2-3b-pure-q8_0.gguf"
+upstream_hf_repo = ""
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "phi3.5-3.8b-pure-q8_0"
+display_name = "Phi-3.5-mini-instruct (Pure `Q8_0`)"
+wave = 3
+family = "Microsoft Phi-3"
+architecture = "phi3"
+quantization = "Q8_0 (pure)"
+format = "GGUF"
+size_gib = 3.78
+active_params_b = 5.670
+checkpoint_filename = "phi3.5-3.8b-pure-q8_0.gguf"
+upstream_hf_repo = ""
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "tev1:latest"
+display_name = "TEv1-4B Decision SLM"
+wave = 4
+family = "Decision & Routing SLMs"
+architecture = "qwen3"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 4.17
+active_params_b = 4.000
+checkpoint_filename = "tev1-latest.gguf"
+upstream_hf_repo = ""
+ollama_tag = "tev1:latest"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "lfm2.5:latest"
+display_name = "LiquidAI LFM2.5-MoE"
+wave = 4
+family = "LiquidAI LFM2 Hybrid"
+architecture = "lfm2moe"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 4.80
+active_params_b = 7.200
+checkpoint_filename = "lfm2.5-latest.gguf"
+upstream_hf_repo = ""
+ollama_tag = "lfm2.5:latest"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "gemma4:latest"
+display_name = "Gemma-4-E4B-IT"
+wave = 4
+family = "Google Gemma 4"
+architecture = "gemma4"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 5.12
+active_params_b = 4.000
+checkpoint_filename = "gemma4-latest.gguf"
+upstream_hf_repo = ""
+ollama_tag = "gemma4:latest"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "qwen2.5-coder:latest"
+display_name = "Qwen2.5-Coder-7B-Instruct"
+wave = 4
+family = "Alibaba Qwen 2.5"
+architecture = "qwen2"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 4.36
+active_params_b = 7.000
+checkpoint_filename = "qwen2.5-coder-latest.gguf"
+upstream_hf_repo = ""
+ollama_tag = "qwen2.5-coder:latest"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "mistral:7b"
+display_name = "Mistral-7B-Instruct-v0.3"
+wave = 4
+family = "Mistral Dense"
+architecture = "mistral"
+quantization = "Q4_0"
+format = "GGUF"
+size_gib = 4.07
+active_params_b = 7.000
+checkpoint_filename = "mistral-7b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "mistral:7b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "mistral-7b-pure-q8_0"
+display_name = "Mistral-7B-Instruct-v0.3 (Pure `Q8_0`)"
+wave = 4
+family = "Mistral Dense"
+architecture = "mistral"
+quantization = "Q8_0 (pure)"
+format = "GGUF"
+size_gib = 7.17
+active_params_b = 7.000
+checkpoint_filename = "mistral-7b-pure-q8_0.gguf"
+upstream_hf_repo = ""
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "granite4.1-guardian:8b"
+display_name = "IBM Granite-4.1-Guardian-8B"
+wave = 5
+family = "Security & Guardrails / Hybrid"
+architecture = "granite"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 6.41
+active_params_b = 8.000
+checkpoint_filename = "granite4.1-guardian-8b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "granite4.1-guardian:8b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "foundation-sec-8b"
+display_name = "Cisco Foundation-Sec-8B-Reasoning"
+wave = 5
+family = "Security & Guardrails"
+architecture = "llama"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 4.58
+active_params_b = 8.000
+checkpoint_filename = "foundation-sec-8b-reasoning-q4_k_m.gguf"
+upstream_hf_repo = "fdtn-ai/Foundation-Sec-8B-Reasoning-Q4_K_M-GGUF"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "llama-guard3:8b"
+display_name = "Llama-Guard-3-8B"
+wave = 5
+family = "Security & Guardrails"
+architecture = "llama"
+quantization = "Q4_0"
+format = "GGUF"
+size_gib = 4.58
+active_params_b = 8.000
+checkpoint_filename = "llama-guard3-8b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "llama-guard3:8b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "llama3.1:8b"
+display_name = "Llama-3.1-8B-Instruct"
+wave = 5
+family = "Meta Llama 3.1"
+architecture = "llama"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 4.58
+active_params_b = 8.000
+checkpoint_filename = "llama3.1-8b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "llama3.1:8b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "qwen3:8b"
+display_name = "Qwen3-8B"
+wave = 5
+family = "Alibaba Qwen 3"
+architecture = "qwen3"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 4.87
+active_params_b = 8.000
+checkpoint_filename = "qwen3-8b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "qwen3:8b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "gemma2:9b"
+display_name = "Gemma-2-9B-IT"
+wave = 5
+family = "Google Gemma 2"
+architecture = "gemma2"
+quantization = "Q4_0"
+format = "GGUF"
+size_gib = 5.07
+active_params_b = 9.000
+checkpoint_filename = "gemma2-9b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "gemma2:9b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "nimble:latest"
+display_name = "Nimble Action/Routing SLM"
+wave = 5
+family = "Decision & Routing SLMs"
+architecture = "qwen3"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 8.87
+active_params_b = 13.300
+checkpoint_filename = "nimble-latest.gguf"
+upstream_hf_repo = ""
+ollama_tag = "nimble:latest"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "gemma3:12b"
+display_name = "Gemma-3-12B-IT"
+wave = 6
+family = "Google Gemma 3"
+architecture = "gemma3"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 6.81
+active_params_b = 12.000
+checkpoint_filename = "gemma3-12b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "gemma3:12b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "mistral-nemo:12b"
+display_name = "Mistral-Nemo-12B-Instruct"
+wave = 6
+family = "Mistral Dense"
+architecture = "mistral"
+quantization = "Q4_0"
+format = "GGUF"
+size_gib = 6.59
+active_params_b = 12.000
+checkpoint_filename = "mistral-nemo-12b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "mistral-nemo:12b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "qwen2.5-coder:14b"
+display_name = "Qwen2.5-Coder-14B-Instruct"
+wave = 6
+family = "Alibaba Qwen 2.5"
+architecture = "qwen2"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 8.37
+active_params_b = 14.000
+checkpoint_filename = "qwen2.5-coder-14b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "qwen2.5-coder:14b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "phi4:14b"
+display_name = "Phi-4-14B"
+wave = 6
+family = "Microsoft Phi-4"
+architecture = "phi3"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 8.43
+active_params_b = 14.000
+checkpoint_filename = "phi4-14b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "phi4:14b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "deepseek-v2:16b"
+display_name = "DeepSeek-V2-Lite-16B (MLA MoE)"
+wave = 6
+family = "DeepSeek MLA"
+architecture = "deepseek2"
+quantization = "Q4_0"
+format = "GGUF"
+size_gib = 8.29
+active_params_b = 16.000
+checkpoint_filename = "deepseek-v2-16b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "deepseek-v2:16b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "mistral-small3.2:24b-instruct-2506-q4_K_M"
+display_name = "Mistral-Small-3.2-24B-Instruct"
+wave = 7
+family = "Mistral 3 Dense"
+architecture = "mistral3"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 14.14
+active_params_b = 24.000
+checkpoint_filename = "mistral-small3.2-24b-instruct-2506-q4_K_M.gguf"
+upstream_hf_repo = ""
+ollama_tag = "mistral-small3.2:24b-instruct-2506-q4_K_M"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "qwen3.8:27b-q4_K_M"
+display_name = "Qwen3.8-27B"
+wave = 7
+family = "Alibaba Qwen 3.8"
+architecture = "qwen3"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 15.66
+active_params_b = 27.000
+checkpoint_filename = "qwen3.8-27b-q4_K_M.gguf"
+upstream_hf_repo = ""
+ollama_tag = "qwen3.8:27b-q4_K_M"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "gemma4:26b"
+display_name = "Gemma-4-26B-A4B-IT (MoE)"
+wave = 7
+family = "Google Gemma 4"
+architecture = "gemma4"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 16.75
+active_params_b = 4.000
+checkpoint_filename = "gemma4-26b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "gemma4:26b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "qwen3-coder:30b-a3b-q4_K_M"
+display_name = "Qwen3-Coder-30B-A3B (MoE)"
+wave = 7
+family = "Alibaba Qwen 3 MoE"
+architecture = "qwen3moe"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 17.28
+active_params_b = 3.000
+checkpoint_filename = "qwen3-coder-30b-a3b-q4_K_M.gguf"
+upstream_hf_repo = ""
+ollama_tag = "qwen3-coder:30b-a3b-q4_K_M"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "gemma4:31b"
+display_name = "Gemma-4-31B-IT"
+wave = 8
+family = "Google Gemma 4"
+architecture = "gemma4"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 18.50
+active_params_b = 31.000
+checkpoint_filename = "gemma4-31b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "gemma4:31b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "qwen2.5-coder:32b"
+display_name = "Qwen2.5-Coder-32B-Instruct"
+wave = 8
+family = "Alibaba Qwen 2.5"
+architecture = "qwen2"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 18.49
+active_params_b = 32.000
+checkpoint_filename = "qwen2.5-coder-32b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "qwen2.5-coder:32b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "qwen3.6:latest"
+display_name = "Qwen3.6-MoE"
+wave = 8
+family = "Alibaba Qwen 3.6 MoE"
+architecture = "qwen35moe"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 22.29
+active_params_b = 33.440
+checkpoint_filename = "qwen3.6-latest.gguf"
+upstream_hf_repo = ""
+ollama_tag = "qwen3.6:latest"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "mixtral:8x7b"
+display_name = "Mixtral-8x7B-Instruct-v0.1 (`Q4_0`)"
+wave = 8
+family = "Mistral Sparse MoE"
+architecture = "mixtral"
+quantization = "Q4_0"
+format = "GGUF"
+size_gib = 24.63
+active_params_b = 7.000
+checkpoint_filename = "mixtral-8x7b.gguf"
+upstream_hf_repo = ""
+ollama_tag = "mixtral:8x7b"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64

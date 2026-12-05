@@ -1,0 +1,3 @@
+id = "ollama-upstream"
+stages = ["fetch", "build", "install", "configure", "execute", "measure"]
+binary = "ollama"

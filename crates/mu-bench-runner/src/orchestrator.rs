@@ -1,0 +1,843 @@
+//! Unattended lifecycle orchestrator: validate configs, execute workflows, sanitize, and publish.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use mu_bench_schema::{
+    BatchIndex, BatchReport, BatchSummary, FilterState, HardwareTargetSummary, ModelCatalog,
+    ModelEntry, ResultStatus, RuntimeBuildRecord, RuntimeEntry, RuntimeModelResult,
+    RuntimeProfileSpec, RuntimeRegistry, SanitizerConfig, SourceProvenance, StageSplitMetrics,
+    TechnicalConfig, VerificationMetrics, WorkflowTiming, assert_zero_machine_leakage,
+    export_results_csv, render_reproduce_commands, sanitize_json_value, sanitize_text,
+};
+use serde::Deserialize;
+
+use crate::s3::{self, S3Config};
+
+/// Options controlling `mu-bench-runner run`.
+#[derive(Debug, Clone)]
+pub struct RunOptions {
+    /// Directory containing `runtimes.toml` and `models.toml`.
+    pub config_dir: PathBuf,
+    /// Workspace root for source checkouts, builds, staging prefixes, and published batches.
+    pub work_dir: PathBuf,
+    /// Batch identifier (`YYYY-MM`).
+    pub batch_id: String,
+    /// Optional explicit runtime ID filter.
+    pub runtime_filter: Option<Vec<String>>,
+    /// Optional explicit model ID filter.
+    pub model_filter: Option<Vec<String>>,
+    /// Optional wave filter (`1..=8`).
+    pub wave_filter: Option<u8>,
+    /// Repeats per model benchmark.
+    pub repeats: u32,
+    /// Resume from existing checkpoint inside `batches/<batch_id>/`.
+    pub resume: bool,
+    /// Publish finished artifacts to Garage / S3.
+    pub publish_s3: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MeasuredOutput {
+    status: ResultStatus,
+    #[serde(default)]
+    diagnostic: Option<String>,
+    #[serde(default)]
+    stages: Option<StageSplitMetrics>,
+    #[serde(default)]
+    verification: Option<VerificationMetrics>,
+}
+
+/// Load and validate `runtimes.toml`, `models.toml`, and per-runtime workflow scripts.
+///
+/// # Errors
+/// Returns an error if TOML files fail validation or enabled runtime workflows are missing.
+pub fn validate_config(config_dir: &Path) -> Result<(RuntimeRegistry, ModelCatalog)> {
+    let repo_root = config_dir.parent().unwrap_or(config_dir);
+    let rt_path = config_dir.join("runtimes.toml");
+    let models_path = config_dir.join("models.toml");
+
+    let rt_raw = fs::read_to_string(&rt_path)
+        .with_context(|| format!("failed reading {}", rt_path.display()))?;
+    let registry = RuntimeRegistry::from_toml_str(&rt_raw)
+        .with_context(|| format!("invalid runtime registry {}", rt_path.display()))?;
+
+    let models_raw = fs::read_to_string(&models_path)
+        .with_context(|| format!("failed reading {}", models_path.display()))?;
+    let catalog = ModelCatalog::from_toml_str(&models_raw)
+        .with_context(|| format!("invalid model catalog {}", models_path.display()))?;
+
+    for rt in registry.enabled_runtimes() {
+        let wf_dir = repo_root.join(&rt.workflow_dir);
+        let wf_toml = wf_dir.join("workflow.toml");
+        let wf_sh = wf_dir.join("workflow.sh");
+        if !wf_toml.is_file() {
+            bail!("missing workflow manifest {}", wf_toml.display());
+        }
+        if !wf_sh.is_file() {
+            bail!("missing workflow script {}", wf_sh.display());
+        }
+    }
+
+    Ok((registry, catalog))
+}
+
+/// Build default runtime sanitizer config from host environment + workspace paths.
+#[must_use]
+pub fn build_sanitizer_config(work_dir: &Path) -> SanitizerConfig {
+    let mut hostnames = Vec::new();
+    if let Ok(h) = std::env::var("HOSTNAME") {
+        if !h.trim().is_empty() {
+            hostnames.push(h);
+        }
+    }
+    if let Ok(h) = fs::read_to_string("/etc/hostname") {
+        let trimmed = h.trim();
+        if !trimmed.is_empty() {
+            hostnames.push(trimmed.to_string());
+        }
+    }
+    let mut forbidden_tokens = Vec::new();
+    if let Ok(extra) = std::env::var("MU_BENCH_FORBIDDEN_TOKENS") {
+        for tok in extra.split(',') {
+            if !tok.trim().is_empty() {
+                forbidden_tokens.push(tok.trim().to_string());
+            }
+        }
+    }
+    let work_str = work_dir.display().to_string();
+    let model_dir = std::env::var("MU_BENCH_MODEL_DIR")
+        .unwrap_or_else(|_| work_dir.join("models").display().to_string());
+    SanitizerConfig {
+        hostnames,
+        forbidden_tokens,
+        workspace_prefixes: vec![work_str],
+        model_dir_prefixes: vec![model_dir],
+        toolchain_dir_prefixes: vec!["/opt/gcc-17".to_string(), "/opt/llvm-24".to_string()],
+    }
+}
+
+/// Execute the automated benchmark campaign across selected runtimes and models.
+///
+/// # Errors
+/// Returns an error if config validation, sanitization, or S3 publishing fails.
+#[allow(clippy::too_many_lines)]
+pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
+    let (registry, catalog) = validate_config(&opts.config_dir)?;
+    let repo_root = opts
+        .config_dir
+        .parent()
+        .unwrap_or(&opts.config_dir)
+        .to_path_buf();
+    let sanitizer = build_sanitizer_config(&opts.work_dir);
+
+    let batch_dir = opts.work_dir.join("batches").join(&opts.batch_id);
+    let locks_dir = batch_dir.join("locks");
+    let repro_dir = batch_dir.join("reproduce");
+    fs::create_dir_all(&locks_dir)?;
+    fs::create_dir_all(&repro_dir)?;
+
+    let selected_models: Vec<ModelEntry> = catalog
+        .models
+        .iter()
+        .filter(|m| opts.wave_filter.is_none_or(|w| m.wave == w))
+        .filter(|m| {
+            opts.model_filter
+                .as_ref()
+                .is_none_or(|list| list.iter().any(|id| id == &m.id))
+        })
+        .cloned()
+        .collect();
+
+    let selected_runtimes: Vec<RuntimeEntry> = registry
+        .enabled_runtimes()
+        .into_iter()
+        .filter(|rt| {
+            opts.runtime_filter
+                .as_ref()
+                .is_none_or(|list| list.iter().any(|id| id == &rt.id))
+        })
+        .cloned()
+        .collect();
+
+    let self_bin = std::env::current_exe().ok();
+    let mut build_records = Vec::new();
+    let mut results = Vec::new();
+
+    let checkpoint_path = batch_dir.join("checkpoint.json");
+    let mut existing_results: BTreeMap<(String, String, String), RuntimeModelResult> =
+        BTreeMap::new();
+    if opts.resume && checkpoint_path.is_file() {
+        if let Ok(raw) = fs::read_to_string(&checkpoint_path) {
+            if let Ok(prev) = serde_json::from_str::<BatchReport>(&raw) {
+                for r in prev.results {
+                    existing_results.insert(
+                        (
+                            r.model_id.clone(),
+                            r.runtime_id.clone(),
+                            r.profile_id.clone(),
+                        ),
+                        r,
+                    );
+                }
+            }
+        }
+    }
+
+    for rt in &selected_runtimes {
+        let rt_work = opts.work_dir.join("runtime-runs").join(&rt.id);
+        let src_dir = opts.work_dir.join("src").join(&rt.id);
+        let build_dir = opts.work_dir.join("build").join(&rt.id);
+        let stage_dir = opts.work_dir.join("stage").join(&rt.id);
+        let out_dir = rt_work.join("meta");
+        fs::create_dir_all(&out_dir)?;
+
+        let wf_sh = repo_root.join(&rt.workflow_dir).join("workflow.sh");
+
+        let (fetch_ms, fetch_res) = timed_step(|| {
+            run_workflow_step(
+                &wf_sh,
+                "fetch",
+                rt,
+                None,
+                None,
+                &src_dir,
+                &build_dir,
+                &stage_dir,
+                &opts.work_dir,
+                &out_dir,
+                opts.repeats,
+                self_bin.as_deref(),
+            )
+        });
+
+        let mut provenance =
+            read_json_or_default::<SourceProvenance>(&out_dir.join("provenance.json"));
+        if provenance.repo_url.is_empty() {
+            provenance.repo_url.clone_from(&rt.repo_url);
+            provenance.branch.clone_from(&rt.branch);
+        }
+        let lock_src = out_dir.join("Cargo.lock");
+        if lock_src.is_file() {
+            let lock_name = format!("{}.Cargo.lock", rt.id);
+            fs::copy(&lock_src, locks_dir.join(&lock_name))?;
+            provenance.lockfile_rel_path = Some(format!("locks/{lock_name}"));
+        }
+
+        let (build_ms, build_res) = if fetch_res.is_ok() {
+            timed_step(|| {
+                run_workflow_step(
+                    &wf_sh,
+                    "build",
+                    rt,
+                    None,
+                    None,
+                    &src_dir,
+                    &build_dir,
+                    &stage_dir,
+                    &opts.work_dir,
+                    &out_dir,
+                    opts.repeats,
+                    self_bin.as_deref(),
+                )
+            })
+        } else {
+            (0, Ok(()))
+        };
+
+        let (install_ms, install_res) = if fetch_res.is_ok() && build_res.is_ok() {
+            timed_step(|| {
+                run_workflow_step(
+                    &wf_sh,
+                    "install",
+                    rt,
+                    None,
+                    None,
+                    &src_dir,
+                    &build_dir,
+                    &stage_dir,
+                    &opts.work_dir,
+                    &out_dir,
+                    opts.repeats,
+                    self_bin.as_deref(),
+                )
+            })
+        } else {
+            (0, Ok(()))
+        };
+
+        let build_err = fetch_res
+            .err()
+            .or_else(|| build_res.err())
+            .or_else(|| install_res.err())
+            .map(|e| sanitize_text(&e.to_string(), &sanitizer));
+
+        for profile in &rt.profiles {
+            let prof_out = rt_work.join(&profile.id);
+            fs::create_dir_all(&prof_out)?;
+
+            let (cfg_ms, cfg_res) = if build_err.is_none() {
+                timed_step(|| {
+                    run_workflow_step(
+                        &wf_sh,
+                        "configure",
+                        rt,
+                        Some(profile),
+                        None,
+                        &src_dir,
+                        &build_dir,
+                        &stage_dir,
+                        &opts.work_dir,
+                        &prof_out,
+                        opts.repeats,
+                        self_bin.as_deref(),
+                    )
+                })
+            } else {
+                (0, Ok(()))
+            };
+            let tech_cfg =
+                read_json_or_default::<TechnicalConfig>(&prof_out.join("technical_config.json"));
+
+            let mut runtime_only_sum_ms: u64 = 0;
+            for model in &selected_models {
+                let ck_key = (model.id.clone(), rt.id.clone(), profile.id.clone());
+                if let Some(prev) = existing_results.get(&ck_key) {
+                    runtime_only_sum_ms = runtime_only_sum_ms
+                        .saturating_add(prev.run_timing.runtime_only_duration_ms);
+                    results.push(prev.clone());
+                    continue;
+                }
+
+                if let Some(err_msg) = &build_err {
+                    results.push(RuntimeModelResult {
+                        model_id: model.id.clone(),
+                        display_name: model.display_name.clone(),
+                        wave: model.wave,
+                        family: model.family.clone(),
+                        architecture: model.architecture.clone(),
+                        quantization: model.quantization.clone(),
+                        size_gib: model.size_gib,
+                        runtime_id: rt.id.clone(),
+                        profile_id: profile.id.clone(),
+                        status: ResultStatus::BuildFailed,
+                        diagnostic: Some(err_msg.clone()),
+                        stages: None,
+                        verification: None,
+                        run_timing: WorkflowTiming {
+                            fetch_duration_ms: fetch_ms,
+                            build_duration_ms: build_ms,
+                            install_duration_ms: install_ms,
+                            configure_duration_ms: cfg_ms,
+                            runtime_only_duration_ms: 0,
+                            total_duration_ms: 0,
+                        }
+                        .with_summed_total(),
+                    });
+                    continue;
+                }
+
+                if let Some(reason) = &model.structural_unsupported_reason {
+                    let st = if reason.to_ascii_lowercase().contains("memlock") {
+                        ResultStatus::MemlockExceeded
+                    } else {
+                        ResultStatus::UnsupportedArch
+                    };
+                    results.push(RuntimeModelResult {
+                        model_id: model.id.clone(),
+                        display_name: model.display_name.clone(),
+                        wave: model.wave,
+                        family: model.family.clone(),
+                        architecture: model.architecture.clone(),
+                        quantization: model.quantization.clone(),
+                        size_gib: model.size_gib,
+                        runtime_id: rt.id.clone(),
+                        profile_id: profile.id.clone(),
+                        status: st,
+                        diagnostic: Some(reason.clone()),
+                        stages: None,
+                        verification: None,
+                        run_timing: WorkflowTiming::default(),
+                    });
+                    continue;
+                }
+
+                if let Err(e) = &cfg_res {
+                    results.push(RuntimeModelResult {
+                        model_id: model.id.clone(),
+                        display_name: model.display_name.clone(),
+                        wave: model.wave,
+                        family: model.family.clone(),
+                        architecture: model.architecture.clone(),
+                        quantization: model.quantization.clone(),
+                        size_gib: model.size_gib,
+                        runtime_id: rt.id.clone(),
+                        profile_id: profile.id.clone(),
+                        status: ResultStatus::RuntimeError,
+                        diagnostic: Some(sanitize_text(&e.to_string(), &sanitizer)),
+                        stages: None,
+                        verification: None,
+                        run_timing: WorkflowTiming::default(),
+                    });
+                    continue;
+                }
+
+                let model_out = prof_out.join(&model.id);
+                fs::create_dir_all(&model_out)?;
+                let (exec_ms, exec_res) = timed_step(|| {
+                    run_workflow_step(
+                        &wf_sh,
+                        "execute",
+                        rt,
+                        Some(profile),
+                        Some(model),
+                        &src_dir,
+                        &build_dir,
+                        &stage_dir,
+                        &opts.work_dir,
+                        &model_out,
+                        opts.repeats,
+                        self_bin.as_deref(),
+                    )?;
+                    run_workflow_step(
+                        &wf_sh,
+                        "measure",
+                        rt,
+                        Some(profile),
+                        Some(model),
+                        &src_dir,
+                        &build_dir,
+                        &stage_dir,
+                        &opts.work_dir,
+                        &model_out,
+                        opts.repeats,
+                        self_bin.as_deref(),
+                    )
+                });
+                runtime_only_sum_ms = runtime_only_sum_ms.saturating_add(exec_ms);
+
+                let cell = match exec_res {
+                    Ok(()) => {
+                        let measured: MeasuredOutput =
+                            read_json_or_default(&model_out.join("stage_metrics.json"));
+                        RuntimeModelResult {
+                            model_id: model.id.clone(),
+                            display_name: model.display_name.clone(),
+                            wave: model.wave,
+                            family: model.family.clone(),
+                            architecture: model.architecture.clone(),
+                            quantization: model.quantization.clone(),
+                            size_gib: model.size_gib,
+                            runtime_id: rt.id.clone(),
+                            profile_id: profile.id.clone(),
+                            status: measured.status,
+                            diagnostic: measured.diagnostic.map(|d| sanitize_text(&d, &sanitizer)),
+                            stages: measured.stages,
+                            verification: measured.verification,
+                            run_timing: WorkflowTiming {
+                                fetch_duration_ms: 0,
+                                build_duration_ms: build_ms,
+                                install_duration_ms: install_ms,
+                                configure_duration_ms: cfg_ms,
+                                runtime_only_duration_ms: exec_ms,
+                                total_duration_ms: 0,
+                            }
+                            .with_summed_total(),
+                        }
+                    }
+                    Err(e) => RuntimeModelResult {
+                        model_id: model.id.clone(),
+                        display_name: model.display_name.clone(),
+                        wave: model.wave,
+                        family: model.family.clone(),
+                        architecture: model.architecture.clone(),
+                        quantization: model.quantization.clone(),
+                        size_gib: model.size_gib,
+                        runtime_id: rt.id.clone(),
+                        profile_id: profile.id.clone(),
+                        status: ResultStatus::RuntimeError,
+                        diagnostic: Some(sanitize_text(&e.to_string(), &sanitizer)),
+                        stages: None,
+                        verification: None,
+                        run_timing: WorkflowTiming {
+                            fetch_duration_ms: 0,
+                            build_duration_ms: build_ms,
+                            install_duration_ms: install_ms,
+                            configure_duration_ms: cfg_ms,
+                            runtime_only_duration_ms: exec_ms,
+                            total_duration_ms: 0,
+                        }
+                        .with_summed_total(),
+                    },
+                };
+                results.push(cell);
+
+                // Checkpoint progress after every model evaluation.
+                let snap = BatchReport {
+                    schema_version: "1.0.0".to_string(),
+                    batch_id: opts.batch_id.clone(),
+                    generated_at_utc: Utc::now().to_rfc3339(),
+                    hardware_target: hardware_summary(),
+                    runtimes: build_records.clone(),
+                    models: selected_models.clone(),
+                    results: results.clone(),
+                };
+                let _ = fs::write(&checkpoint_path, serde_json::to_string_pretty(&snap)?);
+            }
+
+            let runtime_record = RuntimeBuildRecord {
+                runtime_id: rt.id.clone(),
+                display_name: rt.display_name.clone(),
+                profile_id: profile.id.clone(),
+                profile_display_name: profile.display_name.clone(),
+                license: rt.license.clone(),
+                status: if build_err.is_some() {
+                    ResultStatus::BuildFailed
+                } else {
+                    ResultStatus::Supported
+                },
+                provenance: provenance.clone(),
+                technical_config: tech_cfg,
+                timing: WorkflowTiming {
+                    fetch_duration_ms: fetch_ms,
+                    build_duration_ms: build_ms,
+                    install_duration_ms: install_ms,
+                    configure_duration_ms: cfg_ms,
+                    runtime_only_duration_ms: runtime_only_sum_ms,
+                    total_duration_ms: 0,
+                }
+                .with_summed_total(),
+                build_log_excerpt: build_err.clone(),
+            };
+            build_records.push(runtime_record);
+        }
+    }
+
+    let report = BatchReport {
+        schema_version: "1.0.0".to_string(),
+        batch_id: opts.batch_id.clone(),
+        generated_at_utc: Utc::now().to_rfc3339(),
+        hardware_target: hardware_summary(),
+        runtimes: build_records,
+        models: selected_models,
+        results,
+    };
+
+    finalize_and_publish_batch(&report, &opts.work_dir, &sanitizer, opts.publish_s3)
+}
+
+/// Sanitize, validate zero machine leakage, write `manifest.json`/`results.json`/`results.csv`/
+/// `reproduce/*.sh`, update `batches/index.json`, and optionally upload to S3.
+///
+/// # Errors
+/// Returns an error if sanitization fails or filesystem/S3 writes fail.
+pub fn finalize_and_publish_batch(
+    raw_report: &BatchReport,
+    work_dir: &Path,
+    sanitizer: &SanitizerConfig,
+    publish_s3: bool,
+) -> Result<BatchReport> {
+    let mut val = serde_json::to_value(raw_report)?;
+    sanitize_json_value(&mut val, sanitizer);
+    let sanitized_json = serde_json::to_string_pretty(&val)?;
+    assert_zero_machine_leakage(&sanitized_json, sanitizer)
+        .context("fail-closed machine leakage check aborted batch publication")?;
+    let report: BatchReport = serde_json::from_str(&sanitized_json)?;
+
+    let batches_root = work_dir.join("batches");
+    let batch_dir = batches_root.join(&report.batch_id);
+    let repro_dir = batch_dir.join("reproduce");
+    let locks_dir = batch_dir.join("locks");
+    fs::create_dir_all(&repro_dir)?;
+    fs::create_dir_all(&locks_dir)?;
+
+    let results_path = batch_dir.join("results.json");
+    fs::write(&results_path, &sanitized_json)?;
+
+    let manifest_val = serde_json::json!({
+        "schema_version": report.schema_version,
+        "batch_id": report.batch_id,
+        "generated_at_utc": report.generated_at_utc,
+        "hardware_target": report.hardware_target,
+        "runtimes": report.runtimes,
+    });
+    let manifest_json = serde_json::to_string_pretty(&manifest_val)?;
+    assert_zero_machine_leakage(&manifest_json, sanitizer)?;
+    fs::write(batch_dir.join("manifest.json"), &manifest_json)?;
+
+    let selected: BTreeSet<String> = report
+        .runtimes
+        .iter()
+        .map(|r| r.runtime_id.clone())
+        .collect();
+    let filter = FilterState {
+        batch_id: report.batch_id.clone(),
+        baseline_batch_id: None,
+        selected_runtimes: selected,
+        ..FilterState::default()
+    };
+    let csv_body = export_results_csv(&report, &filter);
+    fs::write(batch_dir.join("results.csv"), &csv_body)?;
+
+    for rt in &report.runtimes {
+        let script = format!(
+            "#!/usr/bin/env bash\nset -euo pipefail\n{}\n",
+            render_reproduce_commands(rt, None)
+        );
+        let clean_script = sanitize_text(&script, sanitizer);
+        fs::write(
+            repro_dir.join(format!("{}-{}.sh", rt.runtime_id, rt.profile_id)),
+            clean_script,
+        )?;
+    }
+
+    let s3_cfg = if publish_s3 {
+        Some(S3Config::from_env()?)
+    } else {
+        None
+    };
+    let index_json = update_batch_index(&batches_root, &report, sanitizer, s3_cfg.as_ref())?;
+
+    if let Some(cfg) = &s3_cfg {
+        upload_batch_to_s3(
+            cfg,
+            &report.batch_id,
+            &manifest_json,
+            &sanitized_json,
+            &csv_body,
+            &index_json,
+            &repro_dir,
+            &locks_dir,
+        )?;
+    }
+
+    Ok(report)
+}
+
+fn update_batch_index(
+    batches_root: &Path,
+    report: &BatchReport,
+    sanitizer: &SanitizerConfig,
+    s3_cfg: Option<&S3Config>,
+) -> Result<String> {
+    let index_path = batches_root.join("index.json");
+    let mut index: BatchIndex = if index_path.is_file() {
+        serde_json::from_str(&fs::read_to_string(&index_path)?)?
+    } else if let Some(cfg) = s3_cfg {
+        if let Some(bytes) = s3::get_object_optional(cfg, "batches/index.json")? {
+            serde_json::from_slice(&bytes).unwrap_or_else(|_| empty_index(&report.batch_id))
+        } else {
+            empty_index(&report.batch_id)
+        }
+    } else {
+        empty_index(&report.batch_id)
+    };
+
+    let supported_pairs = report
+        .results
+        .iter()
+        .filter(|r| r.status.is_supported())
+        .count();
+    let summary = BatchSummary {
+        batch_id: report.batch_id.clone(),
+        generated_at_utc: report.generated_at_utc.clone(),
+        total_models: report.models.len(),
+        runtimes_count: report.runtimes.len(),
+        supported_pairs,
+        manifest_path: format!("batches/{}/manifest.json", report.batch_id),
+        results_path: format!("batches/{}/results.json", report.batch_id),
+        csv_path: format!("batches/{}/results.csv", report.batch_id),
+    };
+
+    index.batches.retain(|b| b.batch_id != report.batch_id);
+    index.batches.push(summary);
+    index.batches.sort_by(|a, b| b.batch_id.cmp(&a.batch_id));
+    if let Some(newest) = index.batches.first() {
+        index.latest_batch_id.clone_from(&newest.batch_id);
+    }
+
+    let index_json = serde_json::to_string_pretty(&index)?;
+    assert_zero_machine_leakage(&index_json, sanitizer)?;
+    fs::write(&index_path, &index_json)?;
+    Ok(index_json)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_batch_to_s3(
+    cfg: &S3Config,
+    batch_id: &str,
+    manifest_json: &str,
+    sanitized_json: &str,
+    csv_body: &str,
+    index_json: &str,
+    repro_dir: &Path,
+    locks_dir: &Path,
+) -> Result<()> {
+    s3::put_object(
+        cfg,
+        &format!("batches/{batch_id}/manifest.json"),
+        "application/json",
+        manifest_json.as_bytes(),
+    )?;
+    s3::put_object(
+        cfg,
+        &format!("batches/{batch_id}/results.json"),
+        "application/json",
+        sanitized_json.as_bytes(),
+    )?;
+    s3::put_object(
+        cfg,
+        &format!("batches/{batch_id}/results.csv"),
+        "text/csv",
+        csv_body.as_bytes(),
+    )?;
+    for (dir, sub, mime) in [
+        (repro_dir, "reproduce", "text/x-shellscript"),
+        (locks_dir, "locks", "text/plain"),
+    ] {
+        for entry in fs::read_dir(dir)? {
+            let p = entry?.path();
+            if p.is_file() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    s3::put_object(
+                        cfg,
+                        &format!("batches/{batch_id}/{sub}/{name}"),
+                        mime,
+                        &fs::read(&p)?,
+                    )?;
+                }
+            }
+        }
+    }
+    s3::put_object(
+        cfg,
+        "batches/index.json",
+        "application/json",
+        index_json.as_bytes(),
+    )
+}
+
+fn empty_index(latest: &str) -> BatchIndex {
+    BatchIndex {
+        schema_version: "1.0.0".to_string(),
+        latest_batch_id: latest.to_string(),
+        batches: Vec::new(),
+    }
+}
+
+fn hardware_summary() -> HardwareTargetSummary {
+    let kernel_release = fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map_or_else(|_| "linux-riscv64".to_string(), |s| s.trim().to_string());
+    HardwareTargetSummary {
+        arch: std::env::consts::ARCH.to_string(),
+        soc: "SpacemiT Key Stone K3".to_string(),
+        total_ram_gib: 32,
+        memlock_ceiling_gib: 28,
+        kernel_release,
+        cluster_topology: "8x X100 (VLEN=256) + 8x A100 (VLEN=1024, XSMTVDotII)".to_string(),
+    }
+}
+
+fn timed_step<F, T>(f: F) -> (u64, Result<T>)
+where
+    F: FnOnce() -> Result<T>,
+{
+    let t0 = Instant::now();
+    let res = f();
+    let elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+    (elapsed_ms, res)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_workflow_step(
+    wf_sh: &Path,
+    cmd_name: &str,
+    rt: &RuntimeEntry,
+    profile: Option<&RuntimeProfileSpec>,
+    model: Option<&ModelEntry>,
+    src_dir: &Path,
+    build_dir: &Path,
+    stage_dir: &Path,
+    work_dir: &Path,
+    out_dir: &Path,
+    repeats: u32,
+    ai_pin_bin: Option<&Path>,
+) -> Result<()> {
+    let mut cmd = Command::new("bash");
+    cmd.arg(wf_sh)
+        .arg(cmd_name)
+        .env("MU_BENCH_RUNTIME_ID", &rt.id)
+        .env("MU_BENCH_REPO_URL", &rt.repo_url)
+        .env("MU_BENCH_BRANCH", &rt.branch)
+        .env("MU_BENCH_SRC_DIR", src_dir)
+        .env("MU_BENCH_BUILD_DIR", build_dir)
+        .env("MU_BENCH_STAGE_DIR", stage_dir)
+        .env("MU_BENCH_WORK_DIR", work_dir)
+        .env("MU_BENCH_OUT_DIR", out_dir)
+        .env("MU_BENCH_REPEATS", repeats.to_string());
+
+    let model_dir = std::env::var("MU_BENCH_MODEL_DIR")
+        .unwrap_or_else(|_| work_dir.join("models").display().to_string());
+    cmd.env("MU_BENCH_MODEL_DIR", &model_dir);
+
+    if let Some(pin) = ai_pin_bin {
+        cmd.env("MU_BENCH_AI_PIN", pin);
+    }
+    if let Some(p) = profile {
+        cmd.env("MU_BENCH_PROFILE_ID", &p.id)
+            .env("MU_BENCH_CLUSTER", &p.cpu_cluster)
+            .env("MU_BENCH_MASK", &p.cpu_affinity_mask)
+            .env("MU_BENCH_THREADS", p.threads.to_string())
+            .env("MU_BENCH_VLEN_BITS", p.vlen_bits.to_string())
+            .env("MU_BENCH_IME", p.ime_matrix.to_string())
+            .env(
+                "MU_BENCH_RUNTIME_FLAGS_JSON",
+                serde_json::to_string(&p.runtime_flags)?,
+            );
+    }
+    if let Some(m) = model {
+        let model_path = Path::new(&model_dir).join(&m.checkpoint_filename);
+        let prompt_tok = m.prompt_tokens.first().copied().unwrap_or(128);
+        cmd.env("MU_BENCH_MODEL_ID", &m.id)
+            .env("MU_BENCH_MODEL_PATH", model_path)
+            .env("MU_BENCH_N_CTX", m.default_n_ctx.to_string())
+            .env("MU_BENCH_PROMPT_TOKENS", prompt_tok.to_string())
+            .env("MU_BENCH_GEN_TOKENS", m.gen_tokens.to_string())
+            .env("MU_BENCH_SIZE_GIB", format!("{:.4}", m.size_gib))
+            .env(
+                "MU_BENCH_ACTIVE_PARAMS_B",
+                format!("{:.4}", m.active_params_b),
+            );
+        if let Some(tag) = &m.ollama_tag {
+            cmd.env("MU_BENCH_OLLAMA_TAG", tag);
+        }
+    }
+
+    let output = cmd
+        .output()
+        .with_context(|| format!("failed spawning {} {cmd_name}", wf_sh.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        bail!(
+            "{} {cmd_name} failed (exit {:?}): {}{}",
+            rt.id,
+            output.status.code(),
+            stderr.chars().take(400).collect::<String>(),
+            stdout.chars().take(200).collect::<String>()
+        );
+    }
+    Ok(())
+}
+
+fn read_json_or_default<T: Default + for<'de> Deserialize<'de>>(path: &Path) -> T {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}

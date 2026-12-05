@@ -9,7 +9,7 @@ Use this skill when editing `config/runtimes.toml`, `config/models.toml`, per-ru
 
 ## 1. Public Privacy & Sanitization Invariant
 
-- Never embed internal hostnames, private LAN IPs (`192.168.*`), internal DNS suffixes, or local filesystem paths in committed configs, documentation, or published batch artifacts.
+- Never embed internal hostnames, RFC 1918 private subnets, internal DNS suffixes, or local filesystem paths in committed configs, documentation, or published batch artifacts.
 - `mu-bench-runner` enforces fail-closed verification via `assert_zero_machine_leakage` prior to writing final batch artifacts or uploading to object storage.
 
 ## 2. Editable Runtime & Model Registries

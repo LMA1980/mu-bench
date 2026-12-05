@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+    <meta http-equiv="Pragma" content="no-cache" />
+    <meta http-equiv="Expires" content="0" />
+    <title>mu-bench · SpacemiT K3 Monthly AI Runtime Benchmark</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <script type="module">
+      import init from './mu-bench-web.js';
+      init({ module_or_path: './mu-bench-web_bg.wasm' }).catch((err) => {
+        console.error('Failed to initialize mu-bench-web WASM:', err);
+        const box = document.createElement('div');
+        box.style.cssText = 'padding: 24px; font-family: monospace; color: #ff7b72; background: #0d1117;';
+        const h2 = document.createElement('h2');
+        h2.textContent = 'mu-bench-web Initialization Error';
+        const pre = document.createElement('pre');
+        pre.textContent = String(err);
+        box.appendChild(h2);
+        box.appendChild(pre);
+        document.body.appendChild(box);
+      });
+    </script>
+  </body>
+</html>
