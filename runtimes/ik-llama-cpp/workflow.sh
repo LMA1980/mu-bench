@@ -28,7 +28,8 @@ case "${CMD}" in
       -DGGML_RVV=ON \
       -DGGML_NATIVE=OFF \
       -DLLAMA_CURL=OFF \
-      -DLLAMA_BUILD_TESTS=OFF
+      -DLLAMA_BUILD_TESTS=OFF \
+      -DCMAKE_SYSTEM_IGNORE_PATH="/usr/local;/usr/local/lib;/usr/local/include"
     cmake --build "${BUILD_DIR}" --target llama-bench llama-cli -j "$(nproc)"
     ;;
   install)

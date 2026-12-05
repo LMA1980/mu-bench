@@ -57,30 +57,41 @@ PY
       [[ -n "${item}" ]] && FLAGS+=("${item}")
     done < <(python3 -c 'import json,os; print("\n".join(json.loads(os.environ.get("MU_BENCH_RUNTIME_FLAGS_JSON","[]"))))')
 
+    PROMPT_STR="$(python3 -c 'import os; n=max(16, int(os.environ.get("MU_BENCH_PROMPT_TOKENS","128")) // 2); print(" ".join(["RISC-V vector inference"] * max(4, n // 3)))')"
+    REPEATS="$(( ${MU_BENCH_REPEATS:-3} < 3 ? 3 : ${MU_BENCH_REPEATS:-3} ))"
+
     set +e
-    "${STAGE_DIR}/bin/jero-diag" \
+    /usr/bin/time -v -o "${OUT_DIR}/time_v.log" \
+      "${STAGE_DIR}/bin/jero-diag" \
       --model "${MODEL_FILE}" \
+      --prompt "${PROMPT_STR}" \
       --n-ctx "${MU_BENCH_N_CTX:-2048}" \
       --max-tokens "${MU_BENCH_GEN_TOKENS:-64}" \
-      --repeat "${MU_BENCH_REPEATS:-3}" \
-      --raw-prompt --json \
+      --repeat "${REPEATS}" \
+      --raw-prompt --ignore-eos --json \
       "${FLAGS[@]}" > "${OUT_DIR}/jero_diag_stdout.json" 2> "${OUT_DIR}/jero_diag_stderr.log"
     RC=$?
     set -e
-    python3 - "${RC}" "${OUT_DIR}/jero_diag_stdout.json" "${OUT_DIR}/jero_diag_stderr.log" "${OUT_DIR}/raw_exec.json" <<'PY'
-import json, pathlib, sys
+    python3 - "${RC}" "${OUT_DIR}/jero_diag_stdout.json" "${OUT_DIR}/jero_diag_stderr.log" "${OUT_DIR}/time_v.log" "${OUT_DIR}/raw_exec.json" <<'PY'
+import json, pathlib, re, sys
 rc = int(sys.argv[1])
 stdout_p = pathlib.Path(sys.argv[2])
 stderr_p = pathlib.Path(sys.argv[3])
-out_p = pathlib.Path(sys.argv[4])
+time_p = pathlib.Path(sys.argv[4])
+out_p = pathlib.Path(sys.argv[5])
 err = stderr_p.read_text(encoding="utf-8", errors="replace").strip()[-500:] if stderr_p.is_file() else ""
+rss_kb = 0
+if time_p.is_file():
+    m = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", time_p.read_text(encoding="utf-8", errors="replace"))
+    if m:
+        rss_kb = int(m.group(1))
 payload = None
 if stdout_p.is_file() and stdout_p.read_text(encoding="utf-8", errors="replace").strip():
     try:
         payload = json.loads(stdout_p.read_text(encoding="utf-8"))
     except Exception:
         payload = None
-out_p.write_text(json.dumps({"exit_code": rc, "payload": payload, "stderr": err}, indent=2), encoding="utf-8")
+out_p.write_text(json.dumps({"exit_code": rc, "peak_rss_mib": rss_kb / 1024.0, "payload": payload, "stderr": err}, indent=2), encoding="utf-8")
 PY
     ;;
   measure)
@@ -115,37 +126,50 @@ if rc != 0 or not payload:
     out_p.write_text(json.dumps({"status": st, "diagnostic": err[:320] or f"exit code {rc}"}), encoding="utf-8")
     sys.exit(0)
 
-ttft_mean = float(payload.get("ttft_ms_mean", payload.get("ttft_ms", 0.0)))
-ttft_std = float(payload.get("ttft_ms_std", 0.0))
-pref_mean = float(payload.get("prefill_tok_per_s_mean", payload.get("prefill_tps", 0.0)))
-pref_std = float(payload.get("prefill_tok_per_s_std", 0.0))
-dec_mean = float(payload.get("decode_tok_per_s_mean", payload.get("decode_tps", 0.0)))
-dec_std = float(payload.get("decode_tok_per_s_std", 0.0))
+stats = payload.get("statistics") or {}
+ttft_s = stats.get("ttft_ms") or {}
+pref_s = stats.get("prefill_tokens_per_sec") or {}
+dec_s = stats.get("decode_tokens_per_sec") or {}
+
+ttft_mean = float(ttft_s.get("mean", payload.get("ttft_ms_mean", payload.get("ttft_ms", 0.0))))
+ttft_std = float(ttft_s.get("stddev", payload.get("ttft_ms_std", 0.0)))
+pref_mean = float(pref_s.get("mean", payload.get("prefill_tok_per_s_mean", payload.get("prefill_tps", 0.0))))
+pref_std = float(pref_s.get("stddev", payload.get("prefill_tok_per_s_std", 0.0)))
+dec_mean = float(dec_s.get("mean", payload.get("decode_tok_per_s_mean", payload.get("decode_tps", 0.0))))
+dec_std = float(dec_s.get("stddev", payload.get("decode_tok_per_s_std", 0.0)))
 load_ms = float(payload.get("load_ms_mean", payload.get("mlock_ms", 0.0)))
-rss_mib = float(payload.get("peak_rss_mib", 0.0))
+rss_mib = float(raw.get("peak_rss_mib") or payload.get("peak_rss_mib", 0.0))
 det = bool(payload.get("determinism_verified", False))
 digest = payload.get("token_digest")
+p_actual = int(payload.get("prompt_tokens") or p_tok)
+g_actual = int(payload.get("generated_tokens") or g_tok)
+n_samples = int(payload.get("repeat_count") or repeats)
 
 tpot = (1000.0 / dec_mean) if dec_mean > 0 else 0.0
-pref_ms = (1000.0 * p_tok / pref_mean) if pref_mean > 0 else ttft_mean
-dec_ms = (1000.0 * g_tok / dec_mean) if dec_mean > 0 else 0.0
+pref_ms = float(payload.get("prefill_latency_ms") or ((1000.0 * p_actual / pref_mean) if pref_mean > 0 else ttft_mean))
+dec_ms = float(payload.get("decode_latency_ms") or ((1000.0 * g_actual / dec_mean) if dec_mean > 0 else 0.0))
 bw = size_gib * 1.073741824 * dec_mean if size_gib > 0 and dec_mean > 0 else 0.0
 gops = 2.0 * active_b * pref_mean if active_b > 0 and pref_mean > 0 else 0.0
 
-def stat(m, s=0.0):
-    return {"mean": m, "stddev": s, "min": max(0.0, m - s), "max": m + s, "p50": m, "p95": m + s, "samples": repeats}
+def stat(m, s=0.0, metric_obj=None):
+    if isinstance(metric_obj, dict) and metric_obj:
+        mn = float(metric_obj.get("min", max(0.0, m - s)))
+        mx = float(metric_obj.get("max", m + s))
+        med = float(metric_obj.get("median", m))
+        return {"mean": m, "stddev": s, "min": mn, "max": mx, "p50": med, "p95": mx, "samples": n_samples}
+    return {"mean": m, "stddev": s, "min": max(0.0, m - s), "max": m + s, "p50": m, "p95": m + s, "samples": n_samples}
 
 doc = {
     "status": "supported",
     "diagnostic": None,
     "stages": {
         "load": {"load_ms": stat(load_ms), "repack_ms": None, "weights_mib": size_gib * 1024.0, "peak_rss_mib": rss_mib},
-        "prefill": {"prompt_tokens": p_tok, "ttft_ms": stat(ttft_mean, ttft_std), "prefill_ms": stat(pref_ms), "prefill_tok_per_s": stat(pref_mean, pref_std)},
+        "prefill": {"prompt_tokens": p_actual, "ttft_ms": stat(ttft_mean, ttft_std, ttft_s), "prefill_ms": stat(pref_ms), "prefill_tok_per_s": stat(pref_mean, pref_std, pref_s)},
         "compute": {"forward_ms_per_token": tpot, "effective_mem_bw_gbps": bw, "estimated_gops": gops, "encode_latency_ms": None, "items_per_s": None},
-        "decode": {"generated_tokens": g_tok, "decode_ms": stat(dec_ms), "tpot_ms": stat(tpot), "decode_tok_per_s": stat(dec_mean, dec_std)},
+        "decode": {"generated_tokens": g_actual, "decode_ms": stat(dec_ms), "tpot_ms": stat(tpot), "decode_tok_per_s": stat(dec_mean, dec_std, dec_s)},
     },
     "verification": {
-        "repeats": repeats,
+        "repeats": n_samples,
         "deterministic": det,
         "greedy_token_digest": digest,
         "capability_score_pct": None,
