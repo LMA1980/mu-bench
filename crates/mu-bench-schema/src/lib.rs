@@ -7,6 +7,7 @@ pub mod error;
 pub mod filter;
 pub mod history;
 pub mod metrics;
+pub mod progress;
 pub mod provenance;
 pub mod sanitize;
 
@@ -23,6 +24,10 @@ pub use history::{
 pub use metrics::{
     ComputeStageMetrics, DecodeStageMetrics, LoadStageMetrics, PrefillStageMetrics, ResultStatus,
     StageSplitMetrics, StatSummary, VerificationMetrics, WorkflowTiming,
+};
+pub use progress::{
+    BatchLifecycleState, BatchProgressReport, CellProgressStatus, ProgressCell, ProgressInit,
+    ProgressModelRow, RuntimeColumnProgress,
 };
 pub use provenance::{
     BatchReport, HardwareTargetSummary, RuntimeBuildRecord, RuntimeModelResult, SourceProvenance,
@@ -320,5 +325,90 @@ mod tests {
                 ("Qwen3-0.6B", "rt-z", "x100-rvv"),
             ]
         );
+    }
+
+    #[test]
+    fn batch_progress_tracks_transitions_counts_and_canonical_order() {
+        let mut r1 = synthetic_result("qwen3:0.6b", "rt-z", 80.0, 20.0, ResultStatus::Supported);
+        r1.display_name = "Qwen3-0.6B".to_string();
+        let mut r2 = synthetic_result("llama3.2:1b", "rt-a", 12.0, 7.0, ResultStatus::Supported);
+        r2.display_name = "Llama-3.2-1B-Instruct".to_string();
+        let report = BatchReport {
+            schema_version: "1.0.0".to_string(),
+            batch_id: "2026-12".to_string(),
+            generated_at_utc: "2026-12-05T00:00:00Z".to_string(),
+            hardware_target: HardwareTargetSummary::default(),
+            runtimes: vec![
+                synthetic_runtime("rt-z", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"),
+                synthetic_runtime("rt-a", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            ],
+            models: Vec::new(),
+            results: vec![r1, r2],
+        };
+
+        let synth = BatchProgressReport::from_batch_report(&report);
+        assert_eq!(synth.state, BatchLifecycleState::Finished);
+        assert_eq!(synth.columns.len(), 2);
+        assert_eq!(synth.columns[0].runtime_id, "rt-a");
+        assert_eq!(synth.columns[1].runtime_id, "rt-z");
+        assert_eq!(synth.rows.len(), 2);
+        assert_eq!(synth.rows[0].model_id, "llama3.2:1b");
+        assert_eq!(synth.rows[1].model_id, "qwen3:0.6b");
+        assert_eq!(synth.total_cells, 4);
+        assert_eq!(synth.finished_cells, 2);
+        assert_eq!(synth.pending_cells, 2);
+        assert_eq!(synth.processing_cells, 0);
+
+        let mut live = synth.clone();
+        live.state = BatchLifecycleState::Running;
+        live.set_column_phase(
+            "rt-z",
+            Some("x100-rvv"),
+            Some("execute"),
+            CellProgressStatus::Processing,
+            "2026-12-05T00:01:00Z",
+        );
+        live.set_cell_status(
+            "llama3.2:1b",
+            "rt-z",
+            "x100-rvv",
+            CellProgressStatus::Processing,
+            None,
+            "2026-12-05T00:01:01Z",
+        );
+        assert_eq!(live.processing_cells, 1);
+        assert_eq!(live.pending_cells, 1);
+        assert_eq!(live.finished_cells, 2);
+        assert_eq!(
+            live.columns[1].active_model_id.as_deref(),
+            Some("llama3.2:1b")
+        );
+
+        live.set_cell_status(
+            "llama3.2:1b",
+            "rt-z",
+            "x100-rvv",
+            CellProgressStatus::Finished,
+            Some(ResultStatus::Supported),
+            "2026-12-05T00:02:00Z",
+        );
+        assert_eq!(live.processing_cells, 0);
+        assert_eq!(live.finished_cells, 3);
+        assert_eq!(live.pending_cells, 1);
+        assert_eq!(live.columns[0].status, CellProgressStatus::Pending);
+        assert_eq!(live.columns[1].status, CellProgressStatus::Finished);
+
+        live.set_cell_status(
+            "qwen3:0.6b",
+            "rt-a",
+            "x100-rvv",
+            CellProgressStatus::Finished,
+            Some(ResultStatus::RuntimeError),
+            "2026-12-05T00:03:00Z",
+        );
+        assert_eq!(live.finished_cells, 4);
+        assert_eq!(live.pending_cells, 0);
+        assert_eq!(live.columns[0].status, CellProgressStatus::Finished);
+        assert_eq!(live.columns[1].status, CellProgressStatus::Finished);
     }
 }

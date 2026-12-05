@@ -1,8 +1,9 @@
 //! Pure view-model helpers, KPI aggregation, and formatting for `mu-bench-web`.
 
 use mu_bench_schema::{
-    BatchComparison, BatchReport, ComparisonTransition, FilterState, ResultStatus,
-    RuntimeBuildRecord, RuntimeModelResult, cmp_model_runtime_key,
+    BatchComparison, BatchProgressReport, BatchReport, CellProgressStatus, ComparisonTransition,
+    FilterState, ProgressCell, ProgressModelRow, ResultStatus, RuntimeBuildRecord,
+    RuntimeColumnProgress, RuntimeModelResult, cmp_model_runtime_key,
 };
 
 /// Active navigation tab in the benchmark portal.
@@ -11,12 +12,65 @@ pub enum PortalTab {
     /// Stage-split (`Load · Prefill · Compute · Decode`) table & SVG charts.
     #[default]
     Stages,
+    /// Live batch execution progress matrix (`models x runtime/profiles`).
+    Progress,
     /// Monthly improvements vs. regressions across batches.
     History,
     /// Source provenance, technical configurations, and reproduction commands.
     Reproduce,
     /// Raw JSON/CSV downloads and lockfile inspector.
     RawData,
+}
+
+impl PortalTab {
+    /// Query-string representation for deep links (`?tab=...`).
+    #[must_use]
+    pub const fn as_query_str(self) -> &'static str {
+        match self {
+            Self::Stages => "stages",
+            Self::Progress => "progress",
+            Self::History => "history",
+            Self::Reproduce => "reproduce",
+            Self::RawData => "raw",
+        }
+    }
+
+    /// Parse query-string tab selector (`?tab=...`), defaulting to [`PortalTab::Stages`].
+    #[must_use]
+    pub fn from_query_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "progress" => Self::Progress,
+            "history" => Self::History,
+            "reproduce" => Self::Reproduce,
+            "raw" | "rawdata" => Self::RawData,
+            _ => Self::Stages,
+        }
+    }
+}
+
+/// Row status filter for the live batch progress matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProgressRowFilter {
+    /// Show all matching models.
+    #[default]
+    All,
+    /// Show models with at least one `pending` visible cell.
+    PendingOnly,
+    /// Show models with at least one `processing` visible cell.
+    ProcessingOnly,
+    /// Show models where every visible cell is `finished`.
+    FinishedOnly,
+    /// Show models with at least one non-finished (`pending` or `processing`) visible cell.
+    IncompleteOnly,
+}
+
+/// Filtered slice of a [`BatchProgressReport`] matrix.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FilteredProgressMatrix<'a> {
+    /// Visible runtime/profile columns `(original_col_index, column)`.
+    pub columns: Vec<(usize, &'a RuntimeColumnProgress)>,
+    /// Visible rows paired with cells aligned to `columns`.
+    pub rows: Vec<(&'a ProgressModelRow, Vec<Option<&'a ProgressCell>>)>,
 }
 
 /// Summary KPI metrics for one `(runtime_id, profile_id)` inside a batch.
@@ -197,6 +251,91 @@ pub fn filter_comparison<'a>(
         )
     });
     rows
+}
+
+/// Format live cell progress badge text (`pending` / `processing` / `finished`) and CSS suffix.
+#[must_use]
+pub const fn progress_badge(status: CellProgressStatus) -> (&'static str, &'static str) {
+    match status {
+        CellProgressStatus::Pending => ("pending", "pending"),
+        CellProgressStatus::Processing => ("processing", "processing"),
+        CellProgressStatus::Finished => ("finished", "finished"),
+    }
+}
+
+/// Filter a [`BatchProgressReport`] matrix by active runtime chips, wave, search query, and row state.
+#[must_use]
+pub fn filter_progress_matrix<'a>(
+    progress: &'a BatchProgressReport,
+    filter: &FilterState,
+    row_filter: ProgressRowFilter,
+) -> FilteredProgressMatrix<'a> {
+    let columns: Vec<(usize, &'a RuntimeColumnProgress)> = progress
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, col)| filter.selected_runtimes.contains(&col.runtime_id))
+        .collect();
+
+    let q = filter.search_query.trim().to_ascii_lowercase();
+    let mut rows = Vec::new();
+    for row in &progress.rows {
+        if let Some(w) = filter.wave {
+            if row.wave != w {
+                continue;
+            }
+        }
+        if !q.is_empty() {
+            let hit = row.model_id.to_ascii_lowercase().contains(&q)
+                || row.display_name.to_ascii_lowercase().contains(&q)
+                || row.quantization.to_ascii_lowercase().contains(&q)
+                || row.family.to_ascii_lowercase().contains(&q);
+            if !hit {
+                continue;
+            }
+        }
+
+        let aligned_cells: Vec<Option<&'a ProgressCell>> = columns
+            .iter()
+            .map(|(col_idx, col)| {
+                row.cells
+                    .get(*col_idx)
+                    .filter(|c| c.runtime_id == col.runtime_id && c.profile_id == col.profile_id)
+                    .or_else(|| {
+                        row.cells.iter().find(|c| {
+                            c.runtime_id == col.runtime_id && c.profile_id == col.profile_id
+                        })
+                    })
+            })
+            .collect();
+
+        let keep = match row_filter {
+            ProgressRowFilter::All => true,
+            ProgressRowFilter::PendingOnly => aligned_cells
+                .iter()
+                .flatten()
+                .any(|c| c.status == CellProgressStatus::Pending),
+            ProgressRowFilter::ProcessingOnly => aligned_cells
+                .iter()
+                .flatten()
+                .any(|c| c.status == CellProgressStatus::Processing),
+            ProgressRowFilter::FinishedOnly => {
+                !aligned_cells.is_empty()
+                    && aligned_cells
+                        .iter()
+                        .all(|c| c.is_some_and(|cell| cell.status == CellProgressStatus::Finished))
+            }
+            ProgressRowFilter::IncompleteOnly => aligned_cells
+                .iter()
+                .flatten()
+                .any(|c| c.status != CellProgressStatus::Finished),
+        };
+        if keep {
+            rows.push((row, aligned_cells));
+        }
+    }
+
+    FilteredProgressMatrix { columns, rows }
 }
 
 /// Compute normalized percentage bar width (`0..=100`) for stage visualization.

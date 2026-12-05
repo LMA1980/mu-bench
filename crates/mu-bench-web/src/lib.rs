@@ -10,15 +10,17 @@ mod tests {
     use std::collections::BTreeMap;
 
     use mu_bench_schema::{
-        BatchComparison, BatchIndex, BatchReport, BatchSummary, ComparisonTransition,
-        ComputeStageMetrics, DecodeStageMetrics, FilterState, HardwareTargetSummary,
-        LoadStageMetrics, ModelRegressionDelta, PrefillStageMetrics, ResultStatus,
-        RuntimeBuildRecord, RuntimeModelResult, SourceProvenance, StageSplitMetrics, StatSummary,
-        TechnicalConfig, WorkflowTiming,
+        BatchComparison, BatchIndex, BatchLifecycleState, BatchProgressReport, BatchReport,
+        BatchSummary, CellProgressStatus, ComparisonTransition, ComputeStageMetrics,
+        DecodeStageMetrics, FilterState, HardwareTargetSummary, LoadStageMetrics,
+        ModelRegressionDelta, PrefillStageMetrics, ProgressCell, ProgressModelRow, ResultStatus,
+        RuntimeBuildRecord, RuntimeColumnProgress, RuntimeModelResult, SourceProvenance,
+        StageSplitMetrics, StatSummary, TechnicalConfig, WorkflowTiming,
     };
 
     use crate::view_model::{
-        bar_pct, compute_runtime_kpis, filter_comparison, format_duration_ms, status_badge,
+        PortalTab, ProgressRowFilter, bar_pct, compute_runtime_kpis, filter_comparison,
+        filter_progress_matrix, format_duration_ms, progress_badge, status_badge,
     };
 
     #[test]
@@ -161,5 +163,128 @@ mod tests {
         assert_eq!(sorted_deltas.len(), 2);
         assert_eq!(sorted_deltas[0].model_id, "llama3.2:1b");
         assert_eq!(sorted_deltas[1].model_id, "qwen3:0.6b");
+    }
+
+    fn sample_progress_matrix() -> BatchProgressReport {
+        BatchProgressReport {
+            schema_version: "1.0.0".to_string(),
+            batch_id: "2026-12".to_string(),
+            state: BatchLifecycleState::Running,
+            started_at_utc: "2026-12-05T00:00:00Z".to_string(),
+            updated_at_utc: "2026-12-05T00:01:00Z".to_string(),
+            total_cells: 4,
+            pending_cells: 1,
+            processing_cells: 1,
+            finished_cells: 2,
+            columns: vec![
+                RuntimeColumnProgress {
+                    runtime_id: "rt-a".to_string(),
+                    runtime_display_name: "Runtime A".to_string(),
+                    profile_id: "x100".to_string(),
+                    profile_display_name: "X100".to_string(),
+                    status: CellProgressStatus::Finished,
+                    active_phase: None,
+                    active_model_id: None,
+                },
+                RuntimeColumnProgress {
+                    runtime_id: "rt-b".to_string(),
+                    runtime_display_name: "Runtime B".to_string(),
+                    profile_id: "a100".to_string(),
+                    profile_display_name: "A100".to_string(),
+                    status: CellProgressStatus::Processing,
+                    active_phase: Some("execute".to_string()),
+                    active_model_id: Some("qwen3:0.6b".to_string()),
+                },
+            ],
+            rows: vec![
+                ProgressModelRow {
+                    model_id: "llama3.2:1b".to_string(),
+                    display_name: "Llama-3.2-1B".to_string(),
+                    wave: 1,
+                    family: "Llama".to_string(),
+                    quantization: "Q4_K_M".to_string(),
+                    size_gib: 0.8,
+                    cells: vec![
+                        ProgressCell {
+                            runtime_id: "rt-a".to_string(),
+                            profile_id: "x100".to_string(),
+                            status: CellProgressStatus::Finished,
+                            result_status: Some(ResultStatus::Supported),
+                            updated_at_utc: None,
+                        },
+                        ProgressCell {
+                            runtime_id: "rt-b".to_string(),
+                            profile_id: "a100".to_string(),
+                            status: CellProgressStatus::Pending,
+                            result_status: None,
+                            updated_at_utc: None,
+                        },
+                    ],
+                },
+                ProgressModelRow {
+                    model_id: "qwen3:0.6b".to_string(),
+                    display_name: "Qwen3-0.6B".to_string(),
+                    wave: 1,
+                    family: "Qwen".to_string(),
+                    quantization: "Q4_K_M".to_string(),
+                    size_gib: 0.5,
+                    cells: vec![
+                        ProgressCell {
+                            runtime_id: "rt-a".to_string(),
+                            profile_id: "x100".to_string(),
+                            status: CellProgressStatus::Finished,
+                            result_status: Some(ResultStatus::Supported),
+                            updated_at_utc: None,
+                        },
+                        ProgressCell {
+                            runtime_id: "rt-b".to_string(),
+                            profile_id: "a100".to_string(),
+                            status: CellProgressStatus::Processing,
+                            result_status: None,
+                            updated_at_utc: None,
+                        },
+                    ],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn progress_matrix_filtering_and_badges_work_under_miri() {
+        assert_eq!(
+            progress_badge(CellProgressStatus::Pending),
+            ("pending", "pending")
+        );
+        assert_eq!(
+            progress_badge(CellProgressStatus::Processing),
+            ("processing", "processing")
+        );
+        assert_eq!(
+            progress_badge(CellProgressStatus::Finished),
+            ("finished", "finished")
+        );
+        assert_eq!(PortalTab::from_query_str("progress"), PortalTab::Progress);
+        assert_eq!(PortalTab::Progress.as_query_str(), "progress");
+
+        let progress = sample_progress_matrix();
+        let mut filter = FilterState::default();
+        filter.selected_runtimes.insert("rt-a".to_string());
+        filter.selected_runtimes.insert("rt-b".to_string());
+
+        let proc_only =
+            filter_progress_matrix(&progress, &filter, ProgressRowFilter::ProcessingOnly);
+        assert_eq!(proc_only.columns.len(), 2);
+        assert_eq!(proc_only.rows.len(), 1);
+        assert_eq!(proc_only.rows[0].0.model_id, "qwen3:0.6b");
+
+        let pend_only = filter_progress_matrix(&progress, &filter, ProgressRowFilter::PendingOnly);
+        assert_eq!(pend_only.rows.len(), 1);
+        assert_eq!(pend_only.rows[0].0.model_id, "llama3.2:1b");
+
+        // When rt-b is unselected, both rows are finished across remaining column rt-a.
+        filter.selected_runtimes.remove("rt-b");
+        let fin_rt_a = filter_progress_matrix(&progress, &filter, ProgressRowFilter::FinishedOnly);
+        assert_eq!(fin_rt_a.columns.len(), 1);
+        assert_eq!(fin_rt_a.rows.len(), 2);
     }
 }

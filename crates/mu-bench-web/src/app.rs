@@ -1,19 +1,29 @@
 //! Leptos 0.8 CSR interactive application for `mu-bench-web`.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use gloo_net::http::Request;
 use leptos::prelude::*;
 use mu_bench_schema::{
-    BatchIndex, BatchReport, FilterState, StatusFilter, compute_regression_report,
-    export_results_csv, render_reproduce_commands,
+    BatchIndex, BatchProgressReport, BatchReport, CellProgressStatus, FilterState,
+    HardwareTargetSummary, StatusFilter, compute_regression_report, export_results_csv,
+    render_reproduce_commands,
 };
+use wasm_bindgen::JsCast;
+use wasm_bindgen::prelude::Closure;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::view_model::{
-    PortalTab, bar_pct, compute_runtime_kpis, filter_comparison, format_duration_ms, status_badge,
-    transition_badge,
+    PortalTab, ProgressRowFilter, bar_pct, compute_runtime_kpis, filter_comparison,
+    filter_progress_matrix, format_duration_ms, progress_badge, status_badge, transition_badge,
 };
+
+type IntervalEntry = (i32, Closure<dyn FnMut()>);
+
+thread_local! {
+    static PROGRESS_POLLER: RefCell<Option<IntervalEntry>> = const { RefCell::new(None) };
+}
 
 async fn fetch_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
     let resp = Request::get(url)
@@ -26,6 +36,37 @@ async fn fetch_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, Stri
     resp.json::<T>()
         .await
         .map_err(|e| format!("JSON decode error for {url}: {e}"))
+}
+
+async fn fetch_batch_report_and_progress(
+    batch_id: &str,
+) -> Result<(BatchReport, BatchProgressReport, bool), String> {
+    let results_url = format!("/data/batches/{batch_id}/results.json");
+    let progress_url = format!("/data/batches/{batch_id}/progress.json");
+    match fetch_json::<BatchReport>(&results_url).await {
+        Ok(rep) => {
+            let prog = match fetch_json::<BatchProgressReport>(&progress_url).await {
+                Ok(p) => p,
+                Err(_) => BatchProgressReport::from_batch_report(&rep),
+            };
+            Ok((rep, prog, true))
+        }
+        Err(err) => match fetch_json::<BatchProgressReport>(&progress_url).await {
+            Ok(prog) => {
+                let placeholder = BatchReport {
+                    schema_version: prog.schema_version.clone(),
+                    batch_id: prog.batch_id.clone(),
+                    generated_at_utc: prog.updated_at_utc.clone(),
+                    hardware_target: HardwareTargetSummary::default(),
+                    runtimes: Vec::new(),
+                    models: Vec::new(),
+                    results: Vec::new(),
+                };
+                Ok((placeholder, prog, false))
+            }
+            Err(_) => Err(err),
+        },
+    }
 }
 
 fn read_query_param(key: &str) -> Option<String> {
@@ -42,7 +83,7 @@ fn read_query_param(key: &str) -> Option<String> {
     None
 }
 
-fn sync_url_query(batch: &str, compare: Option<&str>, runtimes: &BTreeSet<String>) {
+fn sync_url_query(batch: &str, compare: Option<&str>, runtimes: &BTreeSet<String>, tab: PortalTab) {
     if let Some(window) = web_sys::window() {
         if let Ok(history) = window.history() {
             let mut params = vec![format!("batch={batch}")];
@@ -54,6 +95,9 @@ fn sync_url_query(batch: &str, compare: Option<&str>, runtimes: &BTreeSet<String
             if !runtimes.is_empty() {
                 let joined: Vec<&str> = runtimes.iter().map(String::as_str).collect();
                 params.push(format!("runtimes={}", joined.join(",")));
+            }
+            if tab != PortalTab::Stages {
+                params.push(format!("tab={}", tab.as_query_str()));
             }
             let new_url = format!("?{}", params.join("&"));
             let _ =
@@ -71,17 +115,86 @@ fn copy_to_clipboard(text: &str) {
 
 /// Root Leptos CSR component.
 #[component]
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::must_use_candidate)]
 pub fn App() -> impl IntoView {
     let (index_sig, set_index) = signal::<Option<BatchIndex>>(None);
     let (report_sig, set_report) = signal::<Option<BatchReport>>(None);
+    let (progress_sig, set_progress) = signal::<Option<BatchProgressReport>>(None);
     let (baseline_sig, set_baseline) = signal::<Option<BatchReport>>(None);
     let (error_sig, set_error) = signal::<Option<String>>(None);
     let (loading_sig, set_loading) = signal::<bool>(true);
 
     let (filter_sig, set_filter) = signal::<FilterState>(FilterState::default());
-    let (tab_sig, set_tab) = signal::<PortalTab>(PortalTab::Stages);
+    let (prog_row_filter_sig, set_prog_row_filter) =
+        signal::<ProgressRowFilter>(ProgressRowFilter::All);
+    let initial_tab = read_query_param("tab")
+        .map(|s| PortalTab::from_query_str(&s))
+        .unwrap_or_default();
+    let has_explicit_tab = read_query_param("tab").is_some();
+    let (tab_sig, set_tab) = signal::<PortalTab>(initial_tab);
     let (copied_sig, set_copied) = signal::<Option<String>>(None);
+
+    let extra_prog_runtimes = Memo::new(move |_| {
+        progress_sig
+            .get()
+            .map(|p| {
+                p.columns
+                    .into_iter()
+                    .map(|c| (c.runtime_id, c.runtime_display_name))
+                    .collect::<Vec<(String, String)>>()
+            })
+            .unwrap_or_default()
+    });
+
+    // 5-second auto-poll while the selected batch reports `state == running`.
+    if let Some(window) = web_sys::window() {
+        let cb = Closure::wrap(Box::new(move || {
+            let is_running = progress_sig
+                .get_untracked()
+                .is_some_and(|p| p.state.is_running());
+            if !is_running {
+                return;
+            }
+            let active_batch = filter_sig.get_untracked().batch_id;
+            if active_batch.is_empty() {
+                return;
+            }
+            spawn_local(async move {
+                let p_url = format!("/data/batches/{active_batch}/progress.json");
+                if let Ok(prog) = fetch_json::<BatchProgressReport>(&p_url).await {
+                    let completed = !prog.state.is_running();
+                    set_progress.set(Some(prog));
+                    if completed {
+                        let r_url = format!("/data/batches/{active_batch}/results.json");
+                        if let Ok(rep) = fetch_json::<BatchReport>(&r_url).await {
+                            set_report.set(Some(rep));
+                        }
+                    }
+                }
+            });
+        }) as Box<dyn FnMut()>);
+        if let Ok(handle) = window.set_interval_with_callback_and_timeout_and_arguments_0(
+            cb.as_ref().unchecked_ref(),
+            5_000,
+        ) {
+            PROGRESS_POLLER.with(|slot| {
+                let mut borrow = slot.borrow_mut();
+                if let Some((old_handle, _)) = borrow.take() {
+                    window.clear_interval_with_handle(old_handle);
+                }
+                *borrow = Some((handle, cb));
+            });
+        }
+    }
+    on_cleanup(|| {
+        if let Some(window) = web_sys::window() {
+            PROGRESS_POLLER.with(|slot| {
+                if let Some((handle, _)) = slot.borrow_mut().take() {
+                    window.clear_interval_with_handle(handle);
+                }
+            });
+        }
+    });
 
     // Initial load: fetch /data/batches/index.json -> default to latest batch + all runtimes selected
     Effect::new(move || {
@@ -97,9 +210,8 @@ pub fn App() -> impl IntoView {
                     } else {
                         idx.latest_batch_id.clone()
                     };
-                    let results_url = format!("/data/batches/{target_batch}/results.json");
-                    match fetch_json::<BatchReport>(&results_url).await {
-                        Ok(rep) => {
+                    match fetch_batch_report_and_progress(&target_batch).await {
+                        Ok((rep, prog, has_results)) => {
                             let mut init_filter = FilterState::from_index_and_report(&idx, &rep);
                             if let Some(q_rt) = read_query_param("runtimes") {
                                 let subset: BTreeSet<String> = q_rt
@@ -111,6 +223,10 @@ pub fn App() -> impl IntoView {
                                 if !subset.is_empty() {
                                     init_filter.selected_runtimes = subset;
                                 }
+                            } else {
+                                for col in &prog.columns {
+                                    init_filter.selected_runtimes.insert(col.runtime_id.clone());
+                                }
                             }
                             if let Some(q_cmp) = read_query_param("compare") {
                                 if idx.batches.iter().any(|b| b.batch_id == q_cmp) {
@@ -119,8 +235,12 @@ pub fn App() -> impl IntoView {
                             }
 
                             let base_id = init_filter.baseline_batch_id.clone();
+                            if !has_explicit_tab && !has_results && prog.state.is_running() {
+                                set_tab.set(PortalTab::Progress);
+                            }
                             set_index.set(Some(idx));
                             set_report.set(Some(rep));
+                            set_progress.set(Some(prog));
                             set_filter.set(init_filter);
                             set_error.set(None);
 
@@ -149,14 +269,22 @@ pub fn App() -> impl IntoView {
         }
         spawn_local(async move {
             set_loading.set(true);
-            let url = format!("/data/batches/{new_batch_id}/results.json");
-            match fetch_json::<BatchReport>(&url).await {
-                Ok(rep) => {
+            match fetch_batch_report_and_progress(&new_batch_id).await {
+                Ok((rep, prog, has_results)) => {
+                    let cur_tab = if !has_results && prog.state.is_running() {
+                        set_tab.set(PortalTab::Progress);
+                        PortalTab::Progress
+                    } else {
+                        tab_sig.get_untracked()
+                    };
                     set_filter.update(|f| {
-                        f.batch_id = rep.batch_id.clone();
+                        f.batch_id.clone_from(&rep.batch_id);
                         // Keep all newly discovered runtimes selected if none match.
-                        let valid: BTreeSet<String> =
+                        let mut valid: BTreeSet<String> =
                             rep.runtimes.iter().map(|r| r.runtime_id.clone()).collect();
+                        for col in &prog.columns {
+                            valid.insert(col.runtime_id.clone());
+                        }
                         if f.selected_runtimes.is_empty()
                             || f.selected_runtimes.intersection(&valid).count() == 0
                         {
@@ -166,9 +294,11 @@ pub fn App() -> impl IntoView {
                             &f.batch_id,
                             f.baseline_batch_id.as_deref(),
                             &f.selected_runtimes,
+                            cur_tab,
                         );
                     });
                     set_report.set(Some(rep));
+                    set_progress.set(Some(prog));
                     set_error.set(None);
                 }
                 Err(e) => set_error.set(Some(e)),
@@ -178,6 +308,7 @@ pub fn App() -> impl IntoView {
     };
 
     let on_select_baseline = move |base_batch_id: String| {
+        let cur_tab = tab_sig.get_untracked();
         set_filter.update(|f| {
             f.baseline_batch_id = if base_batch_id.is_empty() {
                 None
@@ -188,6 +319,7 @@ pub fn App() -> impl IntoView {
                 &f.batch_id,
                 f.baseline_batch_id.as_deref(),
                 &f.selected_runtimes,
+                cur_tab,
             );
         });
         if base_batch_id.is_empty() {
@@ -303,7 +435,7 @@ pub fn App() -> impl IntoView {
                     return view! { <div class="loading-box">"No published batches available yet."</div> }.into_any();
                 };
 
-                // Deduplicate runtime list preserving order
+                // Deduplicate runtime list preserving order from report and progress columns.
                 let mut unique_runtimes: Vec<(String, String, String)> = Vec::new();
                 let mut seen_ids = BTreeSet::new();
                 for rt in &report.runtimes {
@@ -315,8 +447,14 @@ pub fn App() -> impl IntoView {
                         ));
                     }
                 }
+                for (col_rt_id, col_rt_name) in extra_prog_runtimes.get() {
+                    if seen_ids.insert(col_rt_id.clone()) {
+                        unique_runtimes.push((col_rt_id, col_rt_name, "queued".to_string()));
+                    }
+                }
 
                 let filter = filter_sig.get();
+                let cur_tab_for_chips = tab_sig.get();
                 let kpis = compute_runtime_kpis(&report, &filter);
                 let filtered_rows: Vec<mu_bench_schema::RuntimeModelResult> = filter
                     .filter_results(&report)
@@ -337,9 +475,21 @@ pub fn App() -> impl IntoView {
                 let report_for_select_all = report.clone();
                 let report_for_csv = report.clone();
                 let filter_for_csv = filter.clone();
+                let filter_for_progress = filter.clone();
                 let report_for_history = report.clone();
                 let report_for_repro = report.clone();
                 let report_for_raw = report.clone();
+
+                let switch_tab = move |next_tab: PortalTab| {
+                    set_tab.set(next_tab);
+                    let f = filter_sig.get_untracked();
+                    sync_url_query(
+                        &f.batch_id,
+                        f.baseline_batch_id.as_deref(),
+                        &f.selected_runtimes,
+                        next_tab,
+                    );
+                };
 
                 view! {
                     <section class="hw-strip">
@@ -357,9 +507,16 @@ pub fn App() -> impl IntoView {
                             <button
                                 class="chip-action"
                                 on:click=move |_| {
+                                    let prog_cols = progress_sig.get_untracked();
+                                    let cur_t = tab_sig.get_untracked();
                                     set_filter.update(|f| {
                                         f.select_all_runtimes(&report_for_select_all);
-                                        sync_url_query(&f.batch_id, f.baseline_batch_id.as_deref(), &f.selected_runtimes);
+                                        if let Some(p) = &prog_cols {
+                                            for col in &p.columns {
+                                                f.selected_runtimes.insert(col.runtime_id.clone());
+                                            }
+                                        }
+                                        sync_url_query(&f.batch_id, f.baseline_batch_id.as_deref(), &f.selected_runtimes, cur_t);
                                     });
                                 }
                             >
@@ -378,7 +535,7 @@ pub fn App() -> impl IntoView {
                                                 on:click=move |_| {
                                                     set_filter.update(|f| {
                                                         f.toggle_runtime(&toggle_id);
-                                                        sync_url_query(&f.batch_id, f.baseline_batch_id.as_deref(), &f.selected_runtimes);
+                                                        sync_url_query(&f.batch_id, f.baseline_batch_id.as_deref(), &f.selected_runtimes, cur_tab_for_chips);
                                                     });
                                                 }
                                             >
@@ -392,7 +549,7 @@ pub fn App() -> impl IntoView {
                                                 on:click=move |_| {
                                                     set_filter.update(|f| {
                                                         f.select_only_runtime(&only_id);
-                                                        sync_url_query(&f.batch_id, f.baseline_batch_id.as_deref(), &f.selected_runtimes);
+                                                        sync_url_query(&f.batch_id, f.baseline_batch_id.as_deref(), &f.selected_runtimes, cur_tab_for_chips);
                                                     });
                                                 }
                                             >
@@ -450,25 +607,40 @@ pub fn App() -> impl IntoView {
                     <nav class="tabs">
                         <button
                             class=move || if tab_sig.get() == PortalTab::Stages { "tab active" } else { "tab" }
-                            on:click=move |_| set_tab.set(PortalTab::Stages)
+                            on:click=move |_| switch_tab(PortalTab::Stages)
                         >
                             "Stage-Split Comparison"
                         </button>
                         <button
+                            class=move || if tab_sig.get() == PortalTab::Progress { "tab active" } else { "tab" }
+                            on:click=move |_| switch_tab(PortalTab::Progress)
+                        >
+                            {move || {
+                                let live_suffix = progress_sig.get().map(|p| {
+                                    if p.state.is_running() {
+                                        format!(" ({}/{} · LIVE)", p.finished_cells, p.total_cells)
+                                    } else {
+                                        format!(" ({}/{})", p.finished_cells, p.total_cells)
+                                    }
+                                }).unwrap_or_default();
+                                format!("Batch Progress{live_suffix}")
+                            }}
+                        </button>
+                        <button
                             class=move || if tab_sig.get() == PortalTab::History { "tab active" } else { "tab" }
-                            on:click=move |_| set_tab.set(PortalTab::History)
+                            on:click=move |_| switch_tab(PortalTab::History)
                         >
                             "History: Improvements vs Regressions"
                         </button>
                         <button
                             class=move || if tab_sig.get() == PortalTab::Reproduce { "tab active" } else { "tab" }
-                            on:click=move |_| set_tab.set(PortalTab::Reproduce)
+                            on:click=move |_| switch_tab(PortalTab::Reproduce)
                         >
                             "Reproduce & Source Provenance"
                         </button>
                         <button
                             class=move || if tab_sig.get() == PortalTab::RawData { "tab active" } else { "tab" }
-                            on:click=move |_| set_tab.set(PortalTab::RawData)
+                            on:click=move |_| switch_tab(PortalTab::RawData)
                         >
                             "Raw Data & Exports"
                         </button>
@@ -522,6 +694,17 @@ pub fn App() -> impl IntoView {
                     </section>
 
                     {move || match tab_sig.get() {
+                        PortalTab::Progress => {
+                            let prog = progress_sig.get();
+                            render_progress_tab(
+                                prog.as_ref(),
+                                &filter_for_progress,
+                                prog_row_filter_sig.get(),
+                                set_prog_row_filter,
+                                set_progress,
+                                set_report,
+                            )
+                        }
                         PortalTab::Stages => {
                             let rows_view = filtered_rows
                                 .iter()
@@ -747,6 +930,7 @@ pub fn App() -> impl IntoView {
                             view! {
                                 <div class="raw-panel">
                                     <div class="download-row">
+                                        <a class="dl-btn" href=format!("/data/batches/{bid}/progress.json") target="_blank">"Download progress.json"</a>
                                         <a class="dl-btn" href=format!("/data/batches/{bid}/results.json") target="_blank">"Download results.json"</a>
                                         <a class="dl-btn" href=format!("/data/batches/{bid}/results.csv") target="_blank">"Download results.csv"</a>
                                         <a class="dl-btn" href=format!("/data/batches/{bid}/manifest.json") target="_blank">"Download manifest.json"</a>
@@ -766,4 +950,202 @@ pub fn App() -> impl IntoView {
             }}
         </div>
     }
+}
+
+fn render_progress_tab(
+    progress_opt: Option<&BatchProgressReport>,
+    filter: &FilterState,
+    row_filter: ProgressRowFilter,
+    set_row_filter: WriteSignal<ProgressRowFilter>,
+    set_progress: WriteSignal<Option<BatchProgressReport>>,
+    set_report: WriteSignal<Option<BatchReport>>,
+) -> AnyView {
+    let Some(progress) = progress_opt else {
+        return view! {
+            <div class="empty-panel">"No progress matrix available for this batch yet."</div>
+        }
+        .into_any();
+    };
+
+    let filtered = filter_progress_matrix(progress, filter, row_filter);
+    let header_view = render_progress_header(
+        progress,
+        row_filter,
+        set_row_filter,
+        set_progress,
+        set_report,
+    );
+    let table_view = render_progress_matrix_table(progress, &filtered);
+
+    view! {
+        <section class="progress-panel">
+            {header_view}
+            {table_view}
+        </section>
+    }
+    .into_any()
+}
+
+fn render_progress_header(
+    progress: &BatchProgressReport,
+    row_filter: ProgressRowFilter,
+    set_row_filter: WriteSignal<ProgressRowFilter>,
+    set_progress: WriteSignal<Option<BatchProgressReport>>,
+    set_report: WriteSignal<Option<BatchReport>>,
+) -> AnyView {
+    let total = progress.total_cells.max(1);
+    #[allow(clippy::cast_precision_loss)]
+    let fin_pct = (progress.finished_cells as f64 / total as f64) * 100.0;
+    #[allow(clippy::cast_precision_loss)]
+    let proc_pct = (progress.processing_cells as f64 / total as f64) * 100.0;
+    let refresh_batch = progress.batch_id.clone();
+    let (state_label, state_cls) = if progress.state.is_running() {
+        ("RUNNING · auto-refresh 5s", "processing")
+    } else {
+        ("FINISHED", "finished")
+    };
+
+    view! {
+        <div>
+            <div class="prog-strip">
+                <div class="prog-stats">
+                    <span class=format!("prog-pill {state_cls}")>{state_label}</span>
+                    <span>
+                        <strong>{format!("{} / {}", progress.finished_cells, progress.total_cells)}</strong>
+                        {format!(" finished ({fin_pct:.1}%)")}
+                    </span>
+                    <span class="prog-pill pending">{format!("pending: {}", progress.pending_cells)}</span>
+                    <span class="prog-pill processing">{format!("processing: {}", progress.processing_cells)}</span>
+                    <span class="prog-pill finished">{format!("finished: {}", progress.finished_cells)}</span>
+                    <span class="cell-sub">{format!("Updated: {}", progress.updated_at_utc)}</span>
+                </div>
+
+                <div class="prog-controls">
+                    <select
+                        class="input-select"
+                        on:change=move |ev| {
+                            let next = match event_target_value(&ev).as_str() {
+                                "incomplete" => ProgressRowFilter::IncompleteOnly,
+                                "pending" => ProgressRowFilter::PendingOnly,
+                                "processing" => ProgressRowFilter::ProcessingOnly,
+                                "finished" => ProgressRowFilter::FinishedOnly,
+                                _ => ProgressRowFilter::All,
+                            };
+                            set_row_filter.set(next);
+                        }
+                    >
+                        <option value="all" selected=move || row_filter == ProgressRowFilter::All>"All Matrix Rows"</option>
+                        <option value="incomplete" selected=move || row_filter == ProgressRowFilter::IncompleteOnly>"Incomplete Rows Only"</option>
+                        <option value="processing" selected=move || row_filter == ProgressRowFilter::ProcessingOnly>"Has Processing Cell"</option>
+                        <option value="pending" selected=move || row_filter == ProgressRowFilter::PendingOnly>"Has Pending Cell"</option>
+                        <option value="finished" selected=move || row_filter == ProgressRowFilter::FinishedOnly>"All Cells Finished"</option>
+                    </select>
+                    <button
+                        class="chip-action"
+                        on:click=move |_| {
+                            let bid = refresh_batch.clone();
+                            spawn_local(async move {
+                                let p_url = format!("/data/batches/{bid}/progress.json");
+                                if let Ok(p) = fetch_json::<BatchProgressReport>(&p_url).await {
+                                    let done = !p.state.is_running();
+                                    set_progress.set(Some(p));
+                                    if done {
+                                        let r_url = format!("/data/batches/{bid}/results.json");
+                                        if let Ok(r) = fetch_json::<BatchReport>(&r_url).await {
+                                            set_report.set(Some(r));
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    >
+                        "Refresh Now"
+                    </button>
+                </div>
+            </div>
+
+            <div class="prog-bar-outer" title=format!("{fin_pct:.1}% finished")>
+                <div class="prog-bar-finished" style=format!("width: {fin_pct:.2}%")></div>
+                <div class="prog-bar-processing" style=format!("width: {proc_pct:.2}%")></div>
+            </div>
+        </div>
+    }
+    .into_any()
+}
+
+fn render_progress_matrix_table(
+    progress: &BatchProgressReport,
+    filtered: &crate::view_model::FilteredProgressMatrix<'_>,
+) -> AnyView {
+    view! {
+        <div class="matrix-wrap">
+            <table class="matrix-table">
+                <thead>
+                    <tr>
+                        <th class="sticky-col">
+                            <div>{format!("Model ({} / {})", filtered.rows.len(), progress.rows.len())}</div>
+                            <div class="cell-sub">"Quant · Wave"</div>
+                        </th>
+                        {filtered
+                            .columns
+                            .iter()
+                            .map(|(_, col)| {
+                                let (_, col_cls) = progress_badge(col.status);
+                                let phase_line = match (&col.active_phase, &col.active_model_id) {
+                                    (Some(ph), Some(mid)) => format!("{ph}: {mid}"),
+                                    (Some(ph), None) => format!("phase: {ph}"),
+                                    _ => progress_badge(col.status).0.to_string(),
+                                };
+                                view! {
+                                    <th class="matrix-col-head">
+                                        <div>{col.runtime_display_name.clone()}</div>
+                                        <div class="cell-sub">{col.profile_display_name.clone()}</div>
+                                        <div class="cell-outcome">
+                                            <span class=format!("prog-pill {col_cls}")>{phase_line}</span>
+                                        </div>
+                                    </th>
+                                }
+                            })
+                            .collect_view()}
+                    </tr>
+                </thead>
+                <tbody>
+                    {filtered
+                        .rows
+                        .iter()
+                        .map(|(row, cells)| {
+                            view! {
+                                <tr>
+                                    <td class="sticky-col">
+                                        <div class="cell-title">{row.display_name.clone()}</div>
+                                        <div class="cell-sub">
+                                            {format!("{} · {} · W{} · {:.2} GiB", row.model_id, row.quantization, row.wave, row.size_gib)}
+                                        </div>
+                                    </td>
+                                    {cells
+                                        .iter()
+                                        .map(|cell_opt| {
+                                            let status = cell_opt
+                                                .map_or(CellProgressStatus::Pending, |c| c.status);
+                                            let (lbl, cls) = progress_badge(status);
+                                            let outcome_note = cell_opt
+                                                .and_then(|c| c.result_status)
+                                                .map(|rs| status_badge(rs).0);
+                                            view! {
+                                                <td class="matrix-cell">
+                                                    <span class=format!("prog-pill {cls}")>{lbl}</span>
+                                                    {outcome_note.map(|n| view! { <div class="cell-outcome">{n}</div> })}
+                                                </td>
+                                            }
+                                        })
+                                        .collect_view()}
+                                </tr>
+                            }
+                        })
+                        .collect_view()}
+                </tbody>
+            </table>
+        </div>
+    }
+    .into_any()
 }

@@ -3,6 +3,7 @@
 mod import_md;
 mod orchestrator;
 mod pin;
+mod progress;
 mod s3;
 
 use std::path::PathBuf;
@@ -74,6 +75,21 @@ enum Commands {
         #[arg(long)]
         publish_s3: bool,
     },
+    /// Backfill or reconcile `batches/<batch_id>/progress.json` from published/checkpoint state.
+    SyncProgress {
+        #[arg(long)]
+        batch_id: String,
+        #[arg(long, default_value = "config")]
+        config_dir: PathBuf,
+        #[arg(long, default_value = "/var/lib/mu-bench")]
+        work_dir: PathBuf,
+        #[arg(long)]
+        publish_s3: bool,
+        #[arg(long)]
+        force_finished: bool,
+        #[arg(long)]
+        full_catalog: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -134,26 +150,77 @@ fn main() -> Result<()> {
             config_dir,
             work_dir,
             publish_s3,
-        } => {
-            let (registry, catalog) = orchestrator::validate_config(&config_dir)?;
-            let sanitizer = orchestrator::build_sanitizer_config(&work_dir);
-            let raw = import_md::parse_benchmarks_markdown(&input, &batch_id, &registry, &catalog)?;
-            let report =
-                orchestrator::finalize_and_publish_batch(&raw, &work_dir, &sanitizer, publish_s3)?;
-            println!(
-                "Imported batch {}: {} runtimes, {} cells ({} supported).",
-                report.batch_id,
-                report.runtimes.len(),
-                report.results.len(),
-                report
-                    .results
-                    .iter()
-                    .filter(|r| r.status.is_supported())
-                    .count()
-            );
-            Ok(())
-        }
+        } => run_import_markdown(&input, &batch_id, &config_dir, &work_dir, publish_s3),
+        Commands::SyncProgress {
+            batch_id,
+            config_dir,
+            work_dir,
+            publish_s3,
+            force_finished,
+            full_catalog,
+        } => run_sync_progress(
+            &batch_id,
+            &config_dir,
+            &work_dir,
+            publish_s3,
+            force_finished,
+            full_catalog,
+        ),
     }
+}
+
+fn run_import_markdown(
+    input: &std::path::Path,
+    batch_id: &str,
+    config_dir: &std::path::Path,
+    work_dir: &std::path::Path,
+    publish_s3: bool,
+) -> Result<()> {
+    let (registry, catalog) = orchestrator::validate_config(config_dir)?;
+    let sanitizer = orchestrator::build_sanitizer_config(work_dir);
+    let raw = import_md::parse_benchmarks_markdown(input, batch_id, &registry, &catalog)?;
+    let report = orchestrator::finalize_and_publish_batch(&raw, work_dir, &sanitizer, publish_s3)?;
+    println!(
+        "Imported batch {}: {} runtimes, {} cells ({} supported).",
+        report.batch_id,
+        report.runtimes.len(),
+        report.results.len(),
+        report
+            .results
+            .iter()
+            .filter(|r| r.status.is_supported())
+            .count()
+    );
+    Ok(())
+}
+
+fn run_sync_progress(
+    batch_id: &str,
+    config_dir: &std::path::Path,
+    work_dir: &std::path::Path,
+    publish_s3: bool,
+    force_finished: bool,
+    full_catalog: bool,
+) -> Result<()> {
+    let progress = progress::sync_batch_progress(
+        batch_id,
+        config_dir,
+        work_dir,
+        publish_s3,
+        force_finished,
+        full_catalog,
+    )?;
+    println!(
+        "Synced progress for batch {} (state={}): {} models x {} columns ({} finished, {} processing, {} pending).",
+        progress.batch_id,
+        progress.state.as_str(),
+        progress.rows.len(),
+        progress.columns.len(),
+        progress.finished_cells,
+        progress.processing_cells,
+        progress.pending_cells,
+    );
+    Ok(())
 }
 
 #[cfg(test)]
