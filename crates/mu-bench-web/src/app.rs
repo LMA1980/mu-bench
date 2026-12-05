@@ -569,14 +569,20 @@ pub fn App() -> impl IntoView {
                 return;
             }
             spawn_local(async move {
+                let prev_finished = progress_sig.get_untracked().map_or(0, |p| p.finished_cells);
                 let p_url = format!("/data/batches/{active_batch}/progress.json");
                 if let Ok(prog) = fetch_json::<BatchProgressReport>(&p_url).await {
                     let completed = !prog.state.is_running();
+                    let advanced = prog.finished_cells != prev_finished;
                     set_progress.set(Some(prog));
-                    if completed {
+                    if completed || advanced {
                         let r_url = format!("/data/batches/{active_batch}/results.json");
                         if let Ok(rep) = fetch_json::<BatchReport>(&r_url).await {
                             set_report.set(Some(rep));
+                        }
+                        if let Ok(idx) = fetch_json::<BatchIndex>("/data/batches/index.json").await
+                        {
+                            set_index.set(Some(idx));
                         }
                     }
                 }

@@ -19,7 +19,15 @@ case "${CMD}" in
     mu_emit_git_provenance "${SRC_DIR}" "${MU_BENCH_REPO_URL}" "${MU_BENCH_BRANCH}" "${OUT_DIR}/provenance.json"
     ;;
   build)
-    mu_detect_cc_cxx
+    if [[ -x "/usr/bin/gcc" && -x "/usr/bin/g++" ]]; then
+      export CC="/usr/bin/gcc"
+      export CXX="/usr/bin/g++"
+    else
+      mu_detect_cc_cxx
+    fi
+    if [[ -f "${BUILD_DIR}/CMakeCache.txt" ]] && ! grep -q "CMAKE_C_COMPILER:.*=${CC}$" "${BUILD_DIR}/CMakeCache.txt"; then
+      rm -rf "${BUILD_DIR}"
+    fi
     SHA_SHORT="$(git -C "${SRC_DIR}" rev-parse --short=8 HEAD)"
     cmake -G Ninja -S "${SRC_DIR}" -B "${BUILD_DIR}" \
       -DCMAKE_BUILD_TYPE=Release \
@@ -51,15 +59,24 @@ case "${CMD}" in
     fi
     ;;
   configure)
+    if [[ -x "/usr/bin/gcc" && -x "/usr/bin/g++" ]]; then
+      export CC="/usr/bin/gcc"
+      export CXX="/usr/bin/g++"
+    else
+      mu_detect_cc_cxx
+    fi
     GO_VER="$(go version 2>/dev/null || echo 'go')"
-    mu_emit_technical_config "${OUT_DIR}/technical_config.json" "${GO_VER}" \
+    CC_VER="$("${CC}" --version 2>/dev/null | head -n1 || echo "${CC}")"
+    mu_emit_technical_config "${OUT_DIR}/technical_config.json" "${GO_VER} + ${CC_VER}" \
       '["-DCMAKE_BUILD_TYPE=Release","ollama-local"]' \
       "${MU_BENCH_RUNTIME_FLAGS_JSON:-[]}"
     ;;
   execute)
     TAG="${MU_BENCH_OLLAMA_TAG:-}"
     MODEL_FILE=""
-    if [[ -z "${TAG}" ]]; then
+    if [[ -n "${TAG}" ]]; then
+      mu_resolve_model_gguf "" "${TAG}" >/dev/null || true
+    else
       MODEL_FILE="$(mu_resolve_model_gguf "${MU_BENCH_MODEL_PATH:-}" "" || true)"
       if [[ -z "${MODEL_FILE}" ]]; then
         echo '{"status":"skipped","diagnostic":"checkpoint file not staged and no ollama_tag"}' > "${OUT_DIR}/raw_exec.json"
@@ -76,13 +93,13 @@ case "${CMD}" in
     export OLLAMA_KV_CACHE_TYPE=f16
     export OLLAMA_VULKAN=0
     export GGML_VULKAN=0
-    export OLLAMA_KEEP_ALIVE=30m
+    export OLLAMA_KEEP_ALIVE=5m
     export LD_LIBRARY_PATH="${STAGE_DIR}/lib:${STAGE_DIR}/lib/ollama:${LD_LIBRARY_PATH:-}"
 
     rm -f "${OUT_DIR}/eval_responses.json" "${OUT_DIR}/verification.json" "${OUT_DIR}/eval_meta.json"
     mu_run_pinned "${STAGE_DIR}/bin/ollama" serve > "${OUT_DIR}/ollama_serve.log" 2>&1 &
     SRV_PID=$!
-    trap 'kill "${SRV_PID}" 2>/dev/null || true; wait "${SRV_PID}" 2>/dev/null || true' EXIT
+    trap 'mu_kill_process_tree "${SRV_PID}" 2>/dev/null || true; wait "${SRV_PID}" 2>/dev/null || true' EXIT
 
     python3 - "${PORT}" "${TAG}" "${MODEL_FILE}" "${STAGE_DIR}/bin/ollama" "${OUT_DIR}" "${MU_BENCH_N_CTX:-2048}" "${MU_BENCH_THREADS:-8}" "${MU_BENCH_GEN_TOKENS:-64}" "${MU_BENCH_REPEATS:-3}" "${SRV_PID}" "${OUT_DIR}/raw_exec.json" "${MU_BENCH_EVAL_DATASET:-}" "${OUT_DIR}/eval_responses.json" "${OUT_DIR}/eval_meta.json" <<'PY'
 import hashlib, json, os, pathlib, re, subprocess, sys, time, urllib.error, urllib.request
@@ -253,6 +270,17 @@ try:
 
     rss_mib = sample_tree_rss_mib(srv_pid)
 finally:
+    if active_tag:
+        try:
+            unload_req = urllib.request.Request(
+                f"{base}/api/generate",
+                data=json.dumps({"model": active_tag, "prompt": "", "keep_alive": 0}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            urllib.request.urlopen(unload_req, timeout=5).read()
+        except Exception:
+            pass
     if temp_tag:
         try:
             subprocess.run([ollama_bin, "rm", temp_tag], capture_output=True, timeout=30)
@@ -263,6 +291,39 @@ finally:
             modelfile_path.unlink()
         except Exception:
             pass
+    # Terminate all descendant runner/llama-server processes and the server root cleanly.
+    try:
+        import signal as _sig
+        children_map = {}
+        for entry in pathlib.Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            p = int(entry.name)
+            try:
+                txt = (entry / "status").read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                continue
+            for ln in txt.splitlines():
+                if ln.startswith("PPid:"):
+                    children_map.setdefault(int(ln.split()[1]), []).append(p)
+                    break
+        kill_order = []
+        seen_pids = set()
+        def _dfs(cur):
+            if cur in seen_pids:
+                return
+            seen_pids.add(cur)
+            for ch in children_map.get(cur, ()):
+                _dfs(ch)
+            kill_order.append(cur)
+        _dfs(srv_pid)
+        for p in kill_order:
+            try:
+                os.kill(p, _sig.SIGKILL)
+            except Exception:
+                pass
+    except Exception:
+        pass
 
 out_p.write_text(json.dumps({"exit_code": 0 if len(trials) == repeats else 1, "trials": trials, "peak_rss_mib": rss_mib, "deterministic": det, "greedy_token_digest": digest, "stderr": err}, indent=2), encoding="utf-8")
 PY
