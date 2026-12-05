@@ -70,7 +70,7 @@ PY
     install -m 755 "${BIN_PATH}" "${STAGE_DIR}/bin/ollama"
     ;;
   configure)
-    VER="$("${STAGE_DIR}/bin/ollama" --version 2>&1 | head -n1 || echo 'spacemit-ollama-toolkit')"
+    VER="$("${STAGE_DIR}/bin/ollama" --version 2>&1 | tail -n1 | sed 's/^Warning: //' || echo 'spacemit-ollama-toolkit')"
     mu_emit_technical_config "${OUT_DIR}/technical_config.json" "${VER}" \
       '["CPU_RISCV64_SPACEMIT","IME2"]' \
       "${MU_BENCH_RUNTIME_FLAGS_JSON:-[]}"

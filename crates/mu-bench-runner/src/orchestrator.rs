@@ -137,11 +137,47 @@ pub fn build_sanitizer_config(work_dir: &Path) -> SanitizerConfig {
     }
 }
 
+type ResultKeyMap = BTreeMap<(String, String, String), RuntimeModelResult>;
+type RuntimeRecordMap = BTreeMap<(String, String), RuntimeBuildRecord>;
+
+struct PreparedProfile<'a> {
+    rt: &'a RuntimeEntry,
+    profile: &'a RuntimeProfileSpec,
+    src_dir: PathBuf,
+    build_dir: PathBuf,
+    stage_dir: PathBuf,
+    prof_out: PathBuf,
+    wf_sh: PathBuf,
+    fetch_ms: u64,
+    build_ms: u64,
+    install_ms: u64,
+    cfg_ms: u64,
+    build_err: Option<String>,
+    cfg_err: Option<String>,
+    provenance: SourceProvenance,
+    tech_cfg: TechnicalConfig,
+    runtime_only_sum_ms: u64,
+}
+
+struct CampaignContext<'a> {
+    opts: &'a RunOptions,
+    repo_root: &'a Path,
+    locks_dir: &'a Path,
+    eval_dataset: &'a Path,
+    self_bin: Option<&'a Path>,
+    sanitizer: &'a SanitizerConfig,
+    existing_runtimes: &'a BTreeMap<(String, String), RuntimeBuildRecord>,
+}
+
 /// Execute the automated benchmark campaign across selected runtimes and models.
 ///
+/// Phase 1 prepares (`fetch`/`build`/`install`/`configure`) all selected runtimes up front and
+/// publishes an initial sanitized batch snapshot containing the full model catalog and runtime
+/// matrix. Phase 2 evaluates models in Wave 1..=8 order across all prepared runtime profiles and
+/// publishes incremental sanitized snapshots after each model completes.
+///
 /// # Errors
-/// Returns an error if config validation, sanitization, or S3 publishing fails.
-#[allow(clippy::too_many_lines)]
+/// Returns an error if config validation, sanitization, or final S3 publishing fails.
 pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
     let (registry, catalog) = validate_config(&opts.config_dir)?;
     let repo_root = opts
@@ -164,7 +200,103 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
         None
     };
 
-    let selected_models: Vec<ModelEntry> = catalog
+    let (selected_models, selected_runtimes) =
+        filter_catalog_and_registry(&registry, &catalog, opts);
+
+    let self_bin = std::env::current_exe().ok();
+    let eval_dataset_raw = opts.config_dir.join("eval_suite.jsonl");
+    let eval_dataset = fs::canonicalize(&eval_dataset_raw).unwrap_or(eval_dataset_raw);
+    let prev_report = (opts.resume || opts.merge || opts.skip_build)
+        .then(|| load_existing_batch_report(&batch_dir))
+        .flatten();
+
+    let (mut existing_results, existing_runtimes) = collect_existing_state(
+        prev_report.as_ref(),
+        &batch_dir.join("manifest.json"),
+        opts.resume,
+        opts.refresh_missing_accuracy,
+    );
+    let mut progress_pub = init_progress_publisher(
+        opts,
+        &batch_dir,
+        &batches_root,
+        &selected_runtimes,
+        &selected_models,
+        prev_report.as_ref(),
+        &existing_results,
+        &catalog,
+        &registry,
+        &sanitizer,
+        s3_cfg.as_ref(),
+    );
+
+    let ctx = CampaignContext {
+        opts,
+        repo_root: &repo_root,
+        locks_dir: &locks_dir,
+        eval_dataset: &eval_dataset,
+        self_bin: self_bin.as_deref(),
+        sanitizer: &sanitizer,
+        existing_runtimes: &existing_runtimes,
+    };
+
+    // Phase 1: prepare every enabled runtime and profile up front before model evaluation.
+    let mut prepared_profiles = prepare_runtimes(&ctx, &selected_runtimes, &mut progress_pub)?;
+    let checkpoint_path = batch_dir.join("checkpoint.json");
+    let mut results = Vec::new();
+    publish_mid_run_snapshot(
+        opts,
+        prev_report.as_ref(),
+        &prepared_profiles,
+        &selected_models,
+        &results,
+        &registry,
+        &catalog,
+        &checkpoint_path,
+        &sanitizer,
+        s3_cfg.as_ref(),
+        "initial",
+    )?;
+
+    // Phase 2: evaluate models in Wave 1..=8 order across all prepared runtime profiles.
+    run_model_wave_loop(
+        &ctx,
+        &selected_models,
+        &mut prepared_profiles,
+        prev_report.as_ref(),
+        &mut existing_results,
+        &mut results,
+        &registry,
+        &catalog,
+        &checkpoint_path,
+        s3_cfg.as_ref(),
+        &mut progress_pub,
+    )?;
+
+    let report = build_snapshot_report(
+        &opts.batch_id,
+        prev_report.as_ref(),
+        &build_runtime_records(&prepared_profiles),
+        &selected_models,
+        &results,
+        &registry,
+        &catalog,
+    );
+    finalize_and_publish_batch_with_progress(
+        &report,
+        &opts.work_dir,
+        &sanitizer,
+        s3_cfg.as_ref(),
+        Some(&mut progress_pub),
+    )
+}
+
+fn filter_catalog_and_registry(
+    registry: &RuntimeRegistry,
+    catalog: &ModelCatalog,
+    opts: &RunOptions,
+) -> (Vec<ModelEntry>, Vec<RuntimeEntry>) {
+    let selected_models = catalog
         .models
         .iter()
         .filter(|m| opts.wave_filter.is_none_or(|w| m.wave == w))
@@ -175,8 +307,7 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
         })
         .cloned()
         .collect();
-
-    let selected_runtimes: Vec<RuntimeEntry> = registry
+    let selected_runtimes = registry
         .enabled_runtimes()
         .into_iter()
         .filter(|rt| {
@@ -186,45 +317,152 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
         })
         .cloned()
         .collect();
+    (selected_models, selected_runtimes)
+}
 
-    let self_bin = std::env::current_exe().ok();
-    let eval_dataset_raw = opts.config_dir.join("eval_suite.jsonl");
-    let eval_dataset = fs::canonicalize(&eval_dataset_raw).unwrap_or(eval_dataset_raw);
-    let mut build_records = Vec::new();
-    let mut results = Vec::new();
+#[allow(clippy::too_many_arguments)]
+fn run_model_wave_loop(
+    ctx: &CampaignContext<'_>,
+    selected_models: &[ModelEntry],
+    prepared_profiles: &mut [PreparedProfile<'_>],
+    prev_report: Option<&BatchReport>,
+    existing_results: &mut ResultKeyMap,
+    results: &mut Vec<RuntimeModelResult>,
+    registry: &RuntimeRegistry,
+    catalog: &ModelCatalog,
+    checkpoint_path: &Path,
+    s3_cfg: Option<&S3Config>,
+    progress_pub: &mut ProgressPublisher,
+) -> Result<()> {
+    for model in selected_models {
+        let mut model_touched = false;
+        for prep in prepared_profiles.iter_mut() {
+            let (cell, freshly_evaluated) =
+                evaluate_model_for_profile(ctx, model, prep, existing_results, progress_pub)?;
+            model_touched |= freshly_evaluated;
+            results.push(cell);
+        }
+        if model_touched {
+            publish_mid_run_snapshot(
+                ctx.opts,
+                prev_report,
+                prepared_profiles,
+                selected_models,
+                results,
+                registry,
+                catalog,
+                checkpoint_path,
+                ctx.sanitizer,
+                s3_cfg,
+                &model.id,
+            )?;
+        }
+    }
+    Ok(())
+}
 
-    let prev_report = if opts.resume || opts.merge || opts.skip_build {
-        load_existing_batch_report(&batch_dir)
-    } else {
-        None
-    };
-
+#[allow(clippy::too_many_arguments)]
+fn init_progress_publisher(
+    opts: &RunOptions,
+    batch_dir: &Path,
+    batches_root: &Path,
+    selected_runtimes: &[RuntimeEntry],
+    selected_models: &[ModelEntry],
+    prev_report: Option<&BatchReport>,
+    existing_results: &ResultKeyMap,
+    catalog: &ModelCatalog,
+    registry: &RuntimeRegistry,
+    sanitizer: &SanitizerConfig,
+    s3_cfg: Option<&S3Config>,
+) -> ProgressPublisher {
     let now_utc = Utc::now().to_rfc3339();
     let mut initial_progress = BatchProgressReport::from_catalog_and_report(ProgressInit {
         batch_id: &opts.batch_id,
         state: BatchLifecycleState::Running,
         now_utc: &now_utc,
-        selected_runtimes: &selected_runtimes,
-        selected_models: &selected_models,
-        prev_report: prev_report.as_ref(),
-        catalog: &catalog,
-        registry: &registry,
+        selected_runtimes,
+        selected_models,
+        prev_report,
+        catalog,
+        registry,
         preserve_selected_existing: opts.resume,
     });
+    if opts.resume && opts.refresh_missing_accuracy {
+        reset_missing_accuracy_progress(
+            &mut initial_progress,
+            selected_runtimes,
+            selected_models,
+            existing_results,
+            &now_utc,
+        );
+    }
+    let _ = ensure_running_batch_in_index(
+        batches_root,
+        &opts.batch_id,
+        initial_progress.rows.len(),
+        initial_progress.columns.len(),
+        sanitizer,
+        s3_cfg,
+    );
+    let mut progress_pub = ProgressPublisher::new(
+        initial_progress,
+        batch_dir.to_path_buf(),
+        sanitizer.clone(),
+        s3_cfg.cloned(),
+    );
+    let _ = progress_pub.flush();
+    progress_pub
+}
 
-    let checkpoint_path = batch_dir.join("checkpoint.json");
-    let existing_manifest_path = batch_dir.join("manifest.json");
+#[allow(clippy::too_many_arguments)]
+fn publish_mid_run_snapshot(
+    opts: &RunOptions,
+    prev_report: Option<&BatchReport>,
+    prepared_profiles: &[PreparedProfile<'_>],
+    selected_models: &[ModelEntry],
+    results: &[RuntimeModelResult],
+    registry: &RuntimeRegistry,
+    catalog: &ModelCatalog,
+    checkpoint_path: &Path,
+    sanitizer: &SanitizerConfig,
+    s3_cfg: Option<&S3Config>,
+    label: &str,
+) -> Result<()> {
+    let snap = build_snapshot_report(
+        &opts.batch_id,
+        prev_report,
+        &build_runtime_records(prepared_profiles),
+        selected_models,
+        results,
+        registry,
+        catalog,
+    );
+    let _ = fs::write(checkpoint_path, serde_json::to_string_pretty(&snap)?);
+    if let Err(err) =
+        write_and_publish_batch_artifacts(&snap, &opts.work_dir, sanitizer, s3_cfg, false)
+    {
+        eprintln!("warning: mid-run snapshot publication ({label}) failed: {err:#}");
+    }
+    Ok(())
+}
+
+fn collect_existing_state(
+    prev_report: Option<&BatchReport>,
+    existing_manifest_path: &Path,
+    resume: bool,
+    refresh_missing_accuracy: bool,
+) -> (ResultKeyMap, RuntimeRecordMap) {
     let mut existing_results: BTreeMap<(String, String, String), RuntimeModelResult> =
         BTreeMap::new();
     let mut existing_runtimes: BTreeMap<(String, String), RuntimeBuildRecord> = BTreeMap::new();
-    if let Some(prev) = &prev_report {
+    if let Some(prev) = prev_report {
         for rt_rec in &prev.runtimes {
             existing_runtimes.insert(
                 (rt_rec.runtime_id.clone(), rt_rec.profile_id.clone()),
                 rt_rec.clone(),
             );
         }
-        if opts.resume {
+        if resume {
             for r in &prev.results {
                 existing_results.insert(
                     (
@@ -235,7 +473,7 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
                     r.clone(),
                 );
             }
-            if opts.refresh_missing_accuracy {
+            if refresh_missing_accuracy {
                 existing_results.retain(|_, r| {
                     !r.status.is_supported()
                         || r.verification
@@ -243,43 +481,11 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
                             .and_then(VerificationMetrics::answer_accuracy_pct)
                             .is_some()
                 });
-                for rt in &selected_runtimes {
-                    for prof in &rt.profiles {
-                        for m in &selected_models {
-                            let ck = (m.id.clone(), rt.id.clone(), prof.id.clone());
-                            if !existing_results.contains_key(&ck) {
-                                initial_progress.set_cell_status(
-                                    &m.id,
-                                    &rt.id,
-                                    &prof.id,
-                                    CellProgressStatus::Pending,
-                                    None,
-                                    &now_utc,
-                                );
-                            }
-                        }
-                    }
-                }
             }
         }
     }
-    let _ = ensure_running_batch_in_index(
-        &batches_root,
-        &opts.batch_id,
-        initial_progress.rows.len(),
-        initial_progress.columns.len(),
-        &sanitizer,
-        s3_cfg.as_ref(),
-    );
-    let mut progress_pub = ProgressPublisher::new(
-        initial_progress,
-        batch_dir.clone(),
-        sanitizer.clone(),
-        s3_cfg.clone(),
-    );
-    let _ = progress_pub.flush();
     if existing_manifest_path.is_file() {
-        if let Ok(raw) = fs::read_to_string(&existing_manifest_path) {
+        if let Ok(raw) = fs::read_to_string(existing_manifest_path) {
             if let Ok(manifest_val) = serde_json::from_str::<serde_json::Value>(&raw) {
                 if let Some(rts) = manifest_val.get("runtimes") {
                     if let Ok(parsed_rts) =
@@ -295,445 +501,547 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
             }
         }
     }
+    (existing_results, existing_runtimes)
+}
 
-    for rt in &selected_runtimes {
-        let rt_work = opts.work_dir.join("runtime-runs").join(&rt.id);
-        let src_dir = opts.work_dir.join("src").join(&rt.id);
-        let build_dir = opts.work_dir.join("build").join(&rt.id);
-        let stage_dir = opts.work_dir.join("stage").join(&rt.id);
-        let out_dir = rt_work.join("meta");
-        fs::create_dir_all(&out_dir)?;
-
-        let wf_sh = repo_root.join(&rt.workflow_dir).join("workflow.sh");
-        let staged_ready = opts.skip_build && has_staged_binary(&stage_dir);
-
-        let (fetch_ms, fetch_res) = if staged_ready {
-            let prev_fetch = rt
-                .profiles
-                .first()
-                .and_then(|p| existing_runtimes.get(&(rt.id.clone(), p.id.clone())))
-                .map_or(0, |r| r.timing.fetch_duration_ms);
-            (prev_fetch, Ok(()))
-        } else {
-            progress_pub.mark_column_phase(
-                &rt.id,
-                None,
-                Some("fetch"),
-                CellProgressStatus::Processing,
-            );
-            timed_step(|| {
-                run_workflow_step(
-                    &wf_sh,
-                    "fetch",
-                    rt,
-                    None,
-                    None,
-                    &src_dir,
-                    &build_dir,
-                    &stage_dir,
-                    &opts.work_dir,
-                    &out_dir,
-                    opts.repeats,
-                    self_bin.as_deref(),
-                    Some(&eval_dataset),
-                )
-            })
-        };
-
-        let mut provenance =
-            read_json_or_default::<SourceProvenance>(&out_dir.join("provenance.json"));
-        if provenance.repo_url.is_empty() {
-            if let Some(prev_rt) = rt
-                .profiles
-                .first()
-                .and_then(|p| existing_runtimes.get(&(rt.id.clone(), p.id.clone())))
-            {
-                provenance = prev_rt.provenance.clone();
-            } else {
-                provenance.repo_url.clone_from(&rt.repo_url);
-                provenance.branch.clone_from(&rt.branch);
-            }
-        }
-        let lock_src = out_dir.join("Cargo.lock");
-        if lock_src.is_file() {
-            let lock_name = format!("{}.Cargo.lock", rt.id);
-            fs::copy(&lock_src, locks_dir.join(&lock_name))?;
-            provenance.lockfile_rel_path = Some(format!("locks/{lock_name}"));
-        }
-
-        let (build_ms, build_res) = if staged_ready {
-            let prev_build = rt
-                .profiles
-                .first()
-                .and_then(|p| existing_runtimes.get(&(rt.id.clone(), p.id.clone())))
-                .map_or(0, |r| r.timing.build_duration_ms);
-            (prev_build, Ok(()))
-        } else if fetch_res.is_ok() {
-            progress_pub.mark_column_phase(
-                &rt.id,
-                None,
-                Some("build"),
-                CellProgressStatus::Processing,
-            );
-            timed_step(|| {
-                run_workflow_step(
-                    &wf_sh,
-                    "build",
-                    rt,
-                    None,
-                    None,
-                    &src_dir,
-                    &build_dir,
-                    &stage_dir,
-                    &opts.work_dir,
-                    &out_dir,
-                    opts.repeats,
-                    self_bin.as_deref(),
-                    Some(&eval_dataset),
-                )
-            })
-        } else {
-            (0, Ok(()))
-        };
-
-        let (install_ms, install_res) = if staged_ready {
-            let prev_install = rt
-                .profiles
-                .first()
-                .and_then(|p| existing_runtimes.get(&(rt.id.clone(), p.id.clone())))
-                .map_or(0, |r| r.timing.install_duration_ms);
-            (prev_install, Ok(()))
-        } else if fetch_res.is_ok() && build_res.is_ok() {
-            progress_pub.mark_column_phase(
-                &rt.id,
-                None,
-                Some("install"),
-                CellProgressStatus::Processing,
-            );
-            timed_step(|| {
-                run_workflow_step(
-                    &wf_sh,
-                    "install",
-                    rt,
-                    None,
-                    None,
-                    &src_dir,
-                    &build_dir,
-                    &stage_dir,
-                    &opts.work_dir,
-                    &out_dir,
-                    opts.repeats,
-                    self_bin.as_deref(),
-                    Some(&eval_dataset),
-                )
-            })
-        } else {
-            (0, Ok(()))
-        };
-
-        let build_err = fetch_res
-            .err()
-            .or_else(|| build_res.err())
-            .or_else(|| install_res.err())
-            .map(|e| sanitize_text(&e.to_string(), &sanitizer));
-
-        for profile in &rt.profiles {
-            let prof_out = rt_work.join(&profile.id);
-            fs::create_dir_all(&prof_out)?;
-
-            let (cfg_ms, cfg_res) = if build_err.is_none() {
-                progress_pub.mark_column_phase(
-                    &rt.id,
-                    Some(&profile.id),
-                    Some("configure"),
-                    CellProgressStatus::Processing,
-                );
-                timed_step(|| {
-                    run_workflow_step(
-                        &wf_sh,
-                        "configure",
-                        rt,
-                        Some(profile),
+fn reset_missing_accuracy_progress(
+    progress: &mut BatchProgressReport,
+    selected_runtimes: &[RuntimeEntry],
+    selected_models: &[ModelEntry],
+    existing_results: &BTreeMap<(String, String, String), RuntimeModelResult>,
+    now_utc: &str,
+) {
+    for rt in selected_runtimes {
+        for prof in &rt.profiles {
+            for m in selected_models {
+                let ck = (m.id.clone(), rt.id.clone(), prof.id.clone());
+                if !existing_results.contains_key(&ck) {
+                    progress.set_cell_status(
+                        &m.id,
+                        &rt.id,
+                        &prof.id,
+                        CellProgressStatus::Pending,
                         None,
-                        &src_dir,
-                        &build_dir,
-                        &stage_dir,
-                        &opts.work_dir,
-                        &prof_out,
-                        opts.repeats,
-                        self_bin.as_deref(),
-                        Some(&eval_dataset),
-                    )
-                })
-            } else {
-                (0, Ok(()))
-            };
-            let mut tech_cfg =
-                read_json_or_default::<TechnicalConfig>(&prof_out.join("technical_config.json"));
-            if tech_cfg.soc.is_empty() {
-                if let Some(prev_rt) = existing_runtimes.get(&(rt.id.clone(), profile.id.clone())) {
-                    tech_cfg = prev_rt.technical_config.clone();
+                        now_utc,
+                    );
                 }
             }
-
-            let mut runtime_only_sum_ms: u64 = 0;
-            for model in &selected_models {
-                let ck_key = (model.id.clone(), rt.id.clone(), profile.id.clone());
-                if let Some(prev) = existing_results.get(&ck_key) {
-                    runtime_only_sum_ms = runtime_only_sum_ms
-                        .saturating_add(prev.run_timing.runtime_only_duration_ms);
-                    progress_pub.mark_cell_finished(
-                        &model.id,
-                        &rt.id,
-                        &profile.id,
-                        prev.status,
-                        false,
-                    );
-                    results.push(prev.clone());
-                    continue;
-                }
-
-                if let Some(err_msg) = &build_err {
-                    results.push(RuntimeModelResult {
-                        model_id: model.id.clone(),
-                        display_name: model.display_name.clone(),
-                        wave: model.wave,
-                        family: model.family.clone(),
-                        architecture: model.architecture.clone(),
-                        quantization: model.quantization.clone(),
-                        size_gib: model.size_gib,
-                        runtime_id: rt.id.clone(),
-                        profile_id: profile.id.clone(),
-                        status: ResultStatus::BuildFailed,
-                        diagnostic: Some(err_msg.clone()),
-                        stages: None,
-                        verification: None,
-                        run_timing: WorkflowTiming {
-                            fetch_duration_ms: fetch_ms,
-                            build_duration_ms: build_ms,
-                            install_duration_ms: install_ms,
-                            configure_duration_ms: cfg_ms,
-                            runtime_only_duration_ms: 0,
-                            total_duration_ms: 0,
-                        }
-                        .with_summed_total(),
-                    });
-                    progress_pub.mark_cell_finished(
-                        &model.id,
-                        &rt.id,
-                        &profile.id,
-                        ResultStatus::BuildFailed,
-                        false,
-                    );
-                    continue;
-                }
-
-                if let Some(reason) = &model.structural_unsupported_reason {
-                    let st = if reason.to_ascii_lowercase().contains("memlock") {
-                        ResultStatus::MemlockExceeded
-                    } else {
-                        ResultStatus::UnsupportedArch
-                    };
-                    results.push(RuntimeModelResult {
-                        model_id: model.id.clone(),
-                        display_name: model.display_name.clone(),
-                        wave: model.wave,
-                        family: model.family.clone(),
-                        architecture: model.architecture.clone(),
-                        quantization: model.quantization.clone(),
-                        size_gib: model.size_gib,
-                        runtime_id: rt.id.clone(),
-                        profile_id: profile.id.clone(),
-                        status: st,
-                        diagnostic: Some(reason.clone()),
-                        stages: None,
-                        verification: None,
-                        run_timing: WorkflowTiming::default(),
-                    });
-                    progress_pub.mark_cell_finished(&model.id, &rt.id, &profile.id, st, false);
-                    continue;
-                }
-
-                if let Err(e) = &cfg_res {
-                    results.push(RuntimeModelResult {
-                        model_id: model.id.clone(),
-                        display_name: model.display_name.clone(),
-                        wave: model.wave,
-                        family: model.family.clone(),
-                        architecture: model.architecture.clone(),
-                        quantization: model.quantization.clone(),
-                        size_gib: model.size_gib,
-                        runtime_id: rt.id.clone(),
-                        profile_id: profile.id.clone(),
-                        status: ResultStatus::RuntimeError,
-                        diagnostic: Some(sanitize_text(&e.to_string(), &sanitizer)),
-                        stages: None,
-                        verification: None,
-                        run_timing: WorkflowTiming::default(),
-                    });
-                    progress_pub.mark_cell_finished(
-                        &model.id,
-                        &rt.id,
-                        &profile.id,
-                        ResultStatus::RuntimeError,
-                        false,
-                    );
-                    continue;
-                }
-
-                let model_out = prof_out.join(&model.id);
-                fs::create_dir_all(&model_out)?;
-                progress_pub.mark_cell_processing(&model.id, &rt.id, &profile.id);
-                let (exec_ms, exec_res) = timed_step(|| {
-                    run_workflow_step(
-                        &wf_sh,
-                        "execute",
-                        rt,
-                        Some(profile),
-                        Some(model),
-                        &src_dir,
-                        &build_dir,
-                        &stage_dir,
-                        &opts.work_dir,
-                        &model_out,
-                        opts.repeats,
-                        self_bin.as_deref(),
-                        Some(&eval_dataset),
-                    )?;
-                    run_workflow_step(
-                        &wf_sh,
-                        "measure",
-                        rt,
-                        Some(profile),
-                        Some(model),
-                        &src_dir,
-                        &build_dir,
-                        &stage_dir,
-                        &opts.work_dir,
-                        &model_out,
-                        opts.repeats,
-                        self_bin.as_deref(),
-                        Some(&eval_dataset),
-                    )
-                });
-                runtime_only_sum_ms = runtime_only_sum_ms.saturating_add(exec_ms);
-
-                let cell = match exec_res {
-                    Ok(()) => {
-                        let measured: MeasuredOutput =
-                            read_json_or_default(&model_out.join("stage_metrics.json"));
-                        RuntimeModelResult {
-                            model_id: model.id.clone(),
-                            display_name: model.display_name.clone(),
-                            wave: model.wave,
-                            family: model.family.clone(),
-                            architecture: model.architecture.clone(),
-                            quantization: model.quantization.clone(),
-                            size_gib: model.size_gib,
-                            runtime_id: rt.id.clone(),
-                            profile_id: profile.id.clone(),
-                            status: measured.status,
-                            diagnostic: measured.diagnostic.map(|d| sanitize_text(&d, &sanitizer)),
-                            stages: measured.stages,
-                            verification: measured.verification,
-                            run_timing: WorkflowTiming {
-                                fetch_duration_ms: 0,
-                                build_duration_ms: build_ms,
-                                install_duration_ms: install_ms,
-                                configure_duration_ms: cfg_ms,
-                                runtime_only_duration_ms: exec_ms,
-                                total_duration_ms: 0,
-                            }
-                            .with_summed_total(),
-                        }
-                    }
-                    Err(e) => RuntimeModelResult {
-                        model_id: model.id.clone(),
-                        display_name: model.display_name.clone(),
-                        wave: model.wave,
-                        family: model.family.clone(),
-                        architecture: model.architecture.clone(),
-                        quantization: model.quantization.clone(),
-                        size_gib: model.size_gib,
-                        runtime_id: rt.id.clone(),
-                        profile_id: profile.id.clone(),
-                        status: ResultStatus::RuntimeError,
-                        diagnostic: Some(sanitize_text(&e.to_string(), &sanitizer)),
-                        stages: None,
-                        verification: None,
-                        run_timing: WorkflowTiming {
-                            fetch_duration_ms: 0,
-                            build_duration_ms: build_ms,
-                            install_duration_ms: install_ms,
-                            configure_duration_ms: cfg_ms,
-                            runtime_only_duration_ms: exec_ms,
-                            total_duration_ms: 0,
-                        }
-                        .with_summed_total(),
-                    },
-                };
-                let cell_status = cell.status;
-                results.push(cell);
-                progress_pub.mark_cell_finished(&model.id, &rt.id, &profile.id, cell_status, true);
-
-                // Checkpoint progress after every model evaluation, preserving prior batch records.
-                let snap = BatchReport {
-                    schema_version: "1.0.0".to_string(),
-                    batch_id: opts.batch_id.clone(),
-                    generated_at_utc: Utc::now().to_rfc3339(),
-                    hardware_target: hardware_summary(),
-                    runtimes: merge_runtimes(prev_report.as_ref(), &build_records, &registry),
-                    models: merge_models(prev_report.as_ref(), &selected_models, &catalog),
-                    results: merge_results(prev_report.as_ref(), &results, &registry, &catalog),
-                };
-                let _ = fs::write(&checkpoint_path, serde_json::to_string_pretty(&snap)?);
-            }
-
-            let runtime_record = RuntimeBuildRecord {
-                runtime_id: rt.id.clone(),
-                display_name: rt.display_name.clone(),
-                profile_id: profile.id.clone(),
-                profile_display_name: profile.display_name.clone(),
-                license: rt.license.clone(),
-                status: if build_err.is_some() {
-                    ResultStatus::BuildFailed
-                } else {
-                    ResultStatus::Supported
-                },
-                provenance: provenance.clone(),
-                technical_config: tech_cfg,
-                timing: WorkflowTiming {
-                    fetch_duration_ms: fetch_ms,
-                    build_duration_ms: build_ms,
-                    install_duration_ms: install_ms,
-                    configure_duration_ms: cfg_ms,
-                    runtime_only_duration_ms: runtime_only_sum_ms,
-                    total_duration_ms: 0,
-                }
-                .with_summed_total(),
-                build_log_excerpt: build_err.clone(),
-            };
-            build_records.push(runtime_record);
         }
     }
+}
 
-    let report = BatchReport {
-        schema_version: "1.0.0".to_string(),
-        batch_id: opts.batch_id.clone(),
-        generated_at_utc: Utc::now().to_rfc3339(),
-        hardware_target: hardware_summary(),
-        runtimes: merge_runtimes(prev_report.as_ref(), &build_records, &registry),
-        models: merge_models(prev_report.as_ref(), &selected_models, &catalog),
-        results: merge_results(prev_report.as_ref(), &results, &registry, &catalog),
+fn prepare_runtimes<'a>(
+    ctx: &CampaignContext<'_>,
+    selected_runtimes: &'a [RuntimeEntry],
+    progress_pub: &mut ProgressPublisher,
+) -> Result<Vec<PreparedProfile<'a>>> {
+    let mut prepared = Vec::new();
+    for rt in selected_runtimes {
+        prepare_single_runtime(ctx, rt, progress_pub, &mut prepared)?;
+    }
+    Ok(prepared)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_runtime_build_step(
+    ctx: &CampaignContext<'_>,
+    rt: &RuntimeEntry,
+    wf_sh: &Path,
+    step: &str,
+    staged_ready: bool,
+    prior_ms: u64,
+    paths: (&Path, &Path, &Path, &Path),
+    progress_pub: &mut ProgressPublisher,
+) -> (u64, Result<()>) {
+    if staged_ready {
+        return (prior_ms, Ok(()));
+    }
+    progress_pub.mark_column_phase(&rt.id, None, Some(step), CellProgressStatus::Processing);
+    let (src_dir, build_dir, stage_dir, out_dir) = paths;
+    timed_step(|| {
+        run_workflow_step(
+            wf_sh,
+            step,
+            rt,
+            None,
+            None,
+            src_dir,
+            build_dir,
+            stage_dir,
+            &ctx.opts.work_dir,
+            out_dir,
+            ctx.opts.repeats,
+            ctx.self_bin,
+            Some(ctx.eval_dataset),
+        )
+    })
+}
+
+fn prepare_single_runtime<'a>(
+    ctx: &CampaignContext<'_>,
+    rt: &'a RuntimeEntry,
+    progress_pub: &mut ProgressPublisher,
+    prepared: &mut Vec<PreparedProfile<'a>>,
+) -> Result<()> {
+    let rt_work = ctx.opts.work_dir.join("runtime-runs").join(&rt.id);
+    let src_dir = ctx.opts.work_dir.join("src").join(&rt.id);
+    let build_dir = ctx.opts.work_dir.join("build").join(&rt.id);
+    let stage_dir = ctx.opts.work_dir.join("stage").join(&rt.id);
+    let out_dir = rt_work.join("meta");
+    fs::create_dir_all(&out_dir)?;
+
+    let wf_sh = ctx.repo_root.join(&rt.workflow_dir).join("workflow.sh");
+    let staged_ready = ctx.opts.skip_build && has_staged_binary(&stage_dir);
+    let prev_timing = rt
+        .profiles
+        .first()
+        .and_then(|p| ctx.existing_runtimes.get(&(rt.id.clone(), p.id.clone())))
+        .map(|r| &r.timing);
+    let paths = (
+        src_dir.as_path(),
+        build_dir.as_path(),
+        stage_dir.as_path(),
+        out_dir.as_path(),
+    );
+
+    let (fetch_ms, fetch_res) = run_runtime_build_step(
+        ctx,
+        rt,
+        &wf_sh,
+        "fetch",
+        staged_ready,
+        prev_timing.map_or(0, |t| t.fetch_duration_ms),
+        paths,
+        progress_pub,
+    );
+    let provenance = load_runtime_provenance(ctx, rt, &out_dir)?;
+    let (build_ms, build_res) = if fetch_res.is_ok() {
+        run_runtime_build_step(
+            ctx,
+            rt,
+            &wf_sh,
+            "build",
+            staged_ready,
+            prev_timing.map_or(0, |t| t.build_duration_ms),
+            paths,
+            progress_pub,
+        )
+    } else {
+        (0, Ok(()))
+    };
+    let (install_ms, install_res) = if fetch_res.is_ok() && build_res.is_ok() {
+        run_runtime_build_step(
+            ctx,
+            rt,
+            &wf_sh,
+            "install",
+            staged_ready,
+            prev_timing.map_or(0, |t| t.install_duration_ms),
+            paths,
+            progress_pub,
+        )
+    } else {
+        (0, Ok(()))
     };
 
-    finalize_and_publish_batch_with_progress(
-        &report,
-        &opts.work_dir,
-        &sanitizer,
-        s3_cfg.as_ref(),
-        Some(&mut progress_pub),
-    )
+    let build_err = fetch_res
+        .err()
+        .or_else(|| build_res.err())
+        .or_else(|| install_res.err())
+        .map(|e| sanitize_text(&e.to_string(), ctx.sanitizer));
+
+    for profile in &rt.profiles {
+        prepared.push(prepare_runtime_profile(
+            ctx,
+            rt,
+            profile,
+            &rt_work,
+            &wf_sh,
+            paths,
+            (fetch_ms, build_ms, install_ms),
+            build_err.as_deref(),
+            &provenance,
+            progress_pub,
+        )?);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_runtime_profile<'a>(
+    ctx: &CampaignContext<'_>,
+    rt: &'a RuntimeEntry,
+    profile: &'a RuntimeProfileSpec,
+    rt_work: &Path,
+    wf_sh: &Path,
+    paths: (&Path, &Path, &Path, &Path),
+    timings: (u64, u64, u64),
+    build_err: Option<&str>,
+    provenance: &SourceProvenance,
+    progress_pub: &mut ProgressPublisher,
+) -> Result<PreparedProfile<'a>> {
+    let (src_dir, build_dir, stage_dir, _) = paths;
+    let (fetch_ms, build_ms, install_ms) = timings;
+    let prof_out = rt_work.join(&profile.id);
+    fs::create_dir_all(&prof_out)?;
+    let (cfg_ms, cfg_res) = if build_err.is_none() {
+        progress_pub.mark_column_phase(
+            &rt.id,
+            Some(&profile.id),
+            Some("configure"),
+            CellProgressStatus::Processing,
+        );
+        timed_step(|| {
+            run_workflow_step(
+                wf_sh,
+                "configure",
+                rt,
+                Some(profile),
+                None,
+                src_dir,
+                build_dir,
+                stage_dir,
+                &ctx.opts.work_dir,
+                &prof_out,
+                ctx.opts.repeats,
+                ctx.self_bin,
+                Some(ctx.eval_dataset),
+            )
+        })
+    } else {
+        (0, Ok(()))
+    };
+    let cfg_err = cfg_res
+        .err()
+        .map(|e| sanitize_text(&e.to_string(), ctx.sanitizer));
+
+    let mut tech_cfg =
+        read_json_or_default::<TechnicalConfig>(&prof_out.join("technical_config.json"));
+    if tech_cfg.soc.is_empty() {
+        if let Some(prev_rt) = ctx
+            .existing_runtimes
+            .get(&(rt.id.clone(), profile.id.clone()))
+        {
+            tech_cfg = prev_rt.technical_config.clone();
+        }
+    }
+    let phase_label = if build_err.is_some() {
+        "build_failed"
+    } else {
+        "staged"
+    };
+    progress_pub.mark_column_phase(
+        &rt.id,
+        Some(&profile.id),
+        Some(phase_label),
+        CellProgressStatus::Pending,
+    );
+
+    Ok(PreparedProfile {
+        rt,
+        profile,
+        src_dir: src_dir.to_path_buf(),
+        build_dir: build_dir.to_path_buf(),
+        stage_dir: stage_dir.to_path_buf(),
+        prof_out,
+        wf_sh: wf_sh.to_path_buf(),
+        fetch_ms,
+        build_ms,
+        install_ms,
+        cfg_ms,
+        build_err: build_err.map(ToString::to_string),
+        cfg_err,
+        provenance: provenance.clone(),
+        tech_cfg,
+        runtime_only_sum_ms: 0,
+    })
+}
+
+fn load_runtime_provenance(
+    ctx: &CampaignContext<'_>,
+    rt: &RuntimeEntry,
+    out_dir: &Path,
+) -> Result<SourceProvenance> {
+    let mut provenance = read_json_or_default::<SourceProvenance>(&out_dir.join("provenance.json"));
+    if provenance.repo_url.is_empty() {
+        if let Some(prev_rt) = rt
+            .profiles
+            .first()
+            .and_then(|p| ctx.existing_runtimes.get(&(rt.id.clone(), p.id.clone())))
+        {
+            provenance = prev_rt.provenance.clone();
+        } else {
+            provenance.repo_url.clone_from(&rt.repo_url);
+            provenance.branch.clone_from(&rt.branch);
+        }
+    }
+    let lock_src = out_dir.join("Cargo.lock");
+    if lock_src.is_file() {
+        let lock_name = format!("{}.Cargo.lock", rt.id);
+        fs::copy(&lock_src, ctx.locks_dir.join(&lock_name))?;
+        provenance.lockfile_rel_path = Some(format!("locks/{lock_name}"));
+    }
+    Ok(provenance)
+}
+
+fn evaluate_model_for_profile(
+    ctx: &CampaignContext<'_>,
+    model: &ModelEntry,
+    prep: &mut PreparedProfile<'_>,
+    existing_results: &mut ResultKeyMap,
+    progress_pub: &mut ProgressPublisher,
+) -> Result<(RuntimeModelResult, bool)> {
+    let ck_key = (
+        model.id.clone(),
+        prep.rt.id.clone(),
+        prep.profile.id.clone(),
+    );
+    if let Some(prev) = existing_results.remove(&ck_key) {
+        prep.runtime_only_sum_ms = prep
+            .runtime_only_sum_ms
+            .saturating_add(prev.run_timing.runtime_only_duration_ms);
+        progress_pub.mark_cell_finished(
+            &model.id,
+            &prep.rt.id,
+            &prep.profile.id,
+            prev.status,
+            false,
+        );
+        return Ok((prev, false));
+    }
+
+    if let Some(static_cell) = static_refusal_cell(model, prep) {
+        progress_pub.mark_cell_finished(
+            &model.id,
+            &prep.rt.id,
+            &prep.profile.id,
+            static_cell.status,
+            false,
+        );
+        return Ok((static_cell, true));
+    }
+
+    let model_out = prep.prof_out.join(&model.id);
+    fs::create_dir_all(&model_out)?;
+    progress_pub.mark_cell_processing(&model.id, &prep.rt.id, &prep.profile.id);
+    let (exec_ms, exec_res) = timed_step(|| {
+        run_workflow_step(
+            &prep.wf_sh,
+            "execute",
+            prep.rt,
+            Some(prep.profile),
+            Some(model),
+            &prep.src_dir,
+            &prep.build_dir,
+            &prep.stage_dir,
+            &ctx.opts.work_dir,
+            &model_out,
+            ctx.opts.repeats,
+            ctx.self_bin,
+            Some(ctx.eval_dataset),
+        )?;
+        run_workflow_step(
+            &prep.wf_sh,
+            "measure",
+            prep.rt,
+            Some(prep.profile),
+            Some(model),
+            &prep.src_dir,
+            &prep.build_dir,
+            &prep.stage_dir,
+            &ctx.opts.work_dir,
+            &model_out,
+            ctx.opts.repeats,
+            ctx.self_bin,
+            Some(ctx.eval_dataset),
+        )
+    });
+    prep.runtime_only_sum_ms = prep.runtime_only_sum_ms.saturating_add(exec_ms);
+
+    let cell = build_executed_cell(ctx, model, prep, &model_out, exec_ms, exec_res);
+    progress_pub.mark_cell_finished(&model.id, &prep.rt.id, &prep.profile.id, cell.status, true);
+    Ok((cell, true))
+}
+
+fn static_refusal_cell(
+    model: &ModelEntry,
+    prep: &PreparedProfile<'_>,
+) -> Option<RuntimeModelResult> {
+    if let Some(err_msg) = &prep.build_err {
+        return Some(RuntimeModelResult {
+            model_id: model.id.clone(),
+            display_name: model.display_name.clone(),
+            wave: model.wave,
+            family: model.family.clone(),
+            architecture: model.architecture.clone(),
+            quantization: model.quantization.clone(),
+            size_gib: model.size_gib,
+            runtime_id: prep.rt.id.clone(),
+            profile_id: prep.profile.id.clone(),
+            status: ResultStatus::BuildFailed,
+            diagnostic: Some(err_msg.clone()),
+            stages: None,
+            verification: None,
+            run_timing: WorkflowTiming {
+                fetch_duration_ms: prep.fetch_ms,
+                build_duration_ms: prep.build_ms,
+                install_duration_ms: prep.install_ms,
+                configure_duration_ms: prep.cfg_ms,
+                runtime_only_duration_ms: 0,
+                total_duration_ms: 0,
+            }
+            .with_summed_total(),
+        });
+    }
+    if let Some(reason) = &model.structural_unsupported_reason {
+        let st = if reason.to_ascii_lowercase().contains("memlock") {
+            ResultStatus::MemlockExceeded
+        } else {
+            ResultStatus::UnsupportedArch
+        };
+        return Some(RuntimeModelResult {
+            model_id: model.id.clone(),
+            display_name: model.display_name.clone(),
+            wave: model.wave,
+            family: model.family.clone(),
+            architecture: model.architecture.clone(),
+            quantization: model.quantization.clone(),
+            size_gib: model.size_gib,
+            runtime_id: prep.rt.id.clone(),
+            profile_id: prep.profile.id.clone(),
+            status: st,
+            diagnostic: Some(reason.clone()),
+            stages: None,
+            verification: None,
+            run_timing: WorkflowTiming::default(),
+        });
+    }
+    prep.cfg_err.as_ref().map(|cfg_err_msg| RuntimeModelResult {
+        model_id: model.id.clone(),
+        display_name: model.display_name.clone(),
+        wave: model.wave,
+        family: model.family.clone(),
+        architecture: model.architecture.clone(),
+        quantization: model.quantization.clone(),
+        size_gib: model.size_gib,
+        runtime_id: prep.rt.id.clone(),
+        profile_id: prep.profile.id.clone(),
+        status: ResultStatus::RuntimeError,
+        diagnostic: Some(cfg_err_msg.clone()),
+        stages: None,
+        verification: None,
+        run_timing: WorkflowTiming::default(),
+    })
+}
+
+fn build_executed_cell(
+    ctx: &CampaignContext<'_>,
+    model: &ModelEntry,
+    prep: &PreparedProfile<'_>,
+    model_out: &Path,
+    exec_ms: u64,
+    exec_res: Result<()>,
+) -> RuntimeModelResult {
+    let timing = WorkflowTiming {
+        fetch_duration_ms: 0,
+        build_duration_ms: prep.build_ms,
+        install_duration_ms: prep.install_ms,
+        configure_duration_ms: prep.cfg_ms,
+        runtime_only_duration_ms: exec_ms,
+        total_duration_ms: 0,
+    }
+    .with_summed_total();
+
+    match exec_res {
+        Ok(()) => {
+            let measured: MeasuredOutput =
+                read_json_or_default(&model_out.join("stage_metrics.json"));
+            RuntimeModelResult {
+                model_id: model.id.clone(),
+                display_name: model.display_name.clone(),
+                wave: model.wave,
+                family: model.family.clone(),
+                architecture: model.architecture.clone(),
+                quantization: model.quantization.clone(),
+                size_gib: model.size_gib,
+                runtime_id: prep.rt.id.clone(),
+                profile_id: prep.profile.id.clone(),
+                status: measured.status,
+                diagnostic: measured
+                    .diagnostic
+                    .map(|d| sanitize_text(&d, ctx.sanitizer)),
+                stages: measured.stages,
+                verification: measured.verification,
+                run_timing: timing,
+            }
+        }
+        Err(e) => RuntimeModelResult {
+            model_id: model.id.clone(),
+            display_name: model.display_name.clone(),
+            wave: model.wave,
+            family: model.family.clone(),
+            architecture: model.architecture.clone(),
+            quantization: model.quantization.clone(),
+            size_gib: model.size_gib,
+            runtime_id: prep.rt.id.clone(),
+            profile_id: prep.profile.id.clone(),
+            status: ResultStatus::RuntimeError,
+            diagnostic: Some(sanitize_text(&e.to_string(), ctx.sanitizer)),
+            stages: None,
+            verification: None,
+            run_timing: timing,
+        },
+    }
+}
+
+fn build_runtime_records(prepared: &[PreparedProfile<'_>]) -> Vec<RuntimeBuildRecord> {
+    prepared
+        .iter()
+        .map(|prep| RuntimeBuildRecord {
+            runtime_id: prep.rt.id.clone(),
+            display_name: prep.rt.display_name.clone(),
+            profile_id: prep.profile.id.clone(),
+            profile_display_name: prep.profile.display_name.clone(),
+            license: prep.rt.license.clone(),
+            status: if prep.build_err.is_some() {
+                ResultStatus::BuildFailed
+            } else {
+                ResultStatus::Supported
+            },
+            provenance: prep.provenance.clone(),
+            technical_config: prep.tech_cfg.clone(),
+            timing: WorkflowTiming {
+                fetch_duration_ms: prep.fetch_ms,
+                build_duration_ms: prep.build_ms,
+                install_duration_ms: prep.install_ms,
+                configure_duration_ms: prep.cfg_ms,
+                runtime_only_duration_ms: prep.runtime_only_sum_ms,
+                total_duration_ms: 0,
+            }
+            .with_summed_total(),
+            build_log_excerpt: prep.build_err.clone(),
+        })
+        .collect()
+}
+
+fn build_snapshot_report(
+    batch_id: &str,
+    prev_report: Option<&BatchReport>,
+    build_records: &[RuntimeBuildRecord],
+    selected_models: &[ModelEntry],
+    results: &[RuntimeModelResult],
+    registry: &RuntimeRegistry,
+    catalog: &ModelCatalog,
+) -> BatchReport {
+    BatchReport {
+        schema_version: "1.0.0".to_string(),
+        batch_id: batch_id.to_string(),
+        generated_at_utc: Utc::now().to_rfc3339(),
+        hardware_target: hardware_summary(),
+        runtimes: merge_runtimes(prev_report, build_records, registry),
+        models: merge_models(prev_report, selected_models, catalog),
+        results: merge_results(prev_report, results, registry, catalog),
+    }
 }
 
 /// Sanitize, validate zero machine leakage, write `manifest.json`/`results.json`/`results.csv`/
@@ -761,6 +1069,24 @@ fn finalize_and_publish_batch_with_progress(
     sanitizer: &SanitizerConfig,
     s3_cfg: Option<&S3Config>,
     progress_pub: Option<&mut ProgressPublisher>,
+) -> Result<BatchReport> {
+    let report = write_and_publish_batch_artifacts(raw_report, work_dir, sanitizer, s3_cfg, true)?;
+    let batch_dir = work_dir.join("batches").join(&report.batch_id);
+    if let Some(pub_ref) = progress_pub {
+        pub_ref.finish_batch(&report)?;
+    } else {
+        progress::write_finished_progress_from_report(&report, &batch_dir, sanitizer, s3_cfg)?;
+    }
+
+    Ok(report)
+}
+
+fn write_and_publish_batch_artifacts(
+    raw_report: &BatchReport,
+    work_dir: &Path,
+    sanitizer: &SanitizerConfig,
+    s3_cfg: Option<&S3Config>,
+    strict_s3: bool,
 ) -> Result<BatchReport> {
     let mut val = serde_json::to_value(raw_report)?;
     sanitize_json_value(&mut val, sanitizer);
@@ -819,7 +1145,7 @@ fn finalize_and_publish_batch_with_progress(
     let index_json = update_batch_index(&batches_root, &report, sanitizer, s3_cfg)?;
 
     if let Some(cfg) = s3_cfg {
-        upload_batch_to_s3(
+        let res = upload_batch_to_s3(
             cfg,
             &report.batch_id,
             &manifest_json,
@@ -828,13 +1154,15 @@ fn finalize_and_publish_batch_with_progress(
             &index_json,
             &repro_dir,
             &locks_dir,
-        )?;
-    }
-
-    if let Some(pub_ref) = progress_pub {
-        pub_ref.finish_batch(&report)?;
-    } else {
-        progress::write_finished_progress_from_report(&report, &batch_dir, sanitizer, s3_cfg)?;
+        );
+        if strict_s3 {
+            res?;
+        } else if let Err(err) = res {
+            eprintln!(
+                "warning: mid-run S3 upload for {} failed: {err:#}",
+                report.batch_id
+            );
+        }
     }
 
     Ok(report)
@@ -1675,6 +2003,100 @@ esac
         assert!(resumed.results.iter().any(|r| r.runtime_id == "rt-b"
             && r.model_id == "m1"
             && r.status == ResultStatus::Supported));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phase1_prepares_all_runtimes_and_evaluates_in_model_order_with_incremental_snapshots() {
+        let root =
+            std::env::temp_dir().join(format!("mu_bench_wave_order_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cfg_dir = root.join("config");
+        let work_dir = root.join("work");
+        write_test_configs(&cfg_dir, &root);
+
+        let log_path = work_dir.join("exec_order.log");
+        fs::create_dir_all(&work_dir).unwrap();
+        let snapshot_check_path = work_dir.join("mid_run_snapshot_models.txt");
+        let batch_results = work_dir
+            .join("batches")
+            .join("2026-12")
+            .join("results.json");
+
+        for rt in ["rt-a", "rt-b"] {
+            let wf_sh = root.join("runtimes").join(rt).join("workflow.sh");
+            let script = format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p "${{MU_BENCH_OUT_DIR}}"
+echo "${{MU_BENCH_RUNTIME_ID}}:${{1:-}}:${{MU_BENCH_MODEL_ID:-}}" >> "{}"
+case "${{1:-}}" in
+  fetch)
+    echo '{{"short_sha":"abc12345"}}' > "${{MU_BENCH_OUT_DIR}}/provenance.json"
+    ;;
+  configure)
+    echo '{{}}' > "${{MU_BENCH_OUT_DIR}}/technical_config.json"
+    ;;
+  execute)
+    if [[ "${{MU_BENCH_MODEL_ID:-}}" == "m2" && -f "{}" ]]; then
+      python3 -c "import json,pathlib; d=json.loads(pathlib.Path('{}').read_text()); pathlib.Path('{}').write_text(str(len(d['models']))+':'+str(len(d['results'])))"
+    fi
+    ;;
+  measure)
+    echo '{{"status":"skipped","diagnostic":"ok"}}' > "${{MU_BENCH_OUT_DIR}}/stage_metrics.json"
+    ;;
+esac
+"#,
+                log_path.display(),
+                batch_results.display(),
+                batch_results.display(),
+                snapshot_check_path.display()
+            );
+            fs::write(&wf_sh, script).unwrap();
+        }
+
+        let opts = RunOptions {
+            config_dir: cfg_dir,
+            work_dir: work_dir.clone(),
+            batch_id: "2026-12".to_string(),
+            runtime_filter: None,
+            model_filter: None,
+            wave_filter: None,
+            repeats: 1,
+            resume: false,
+            refresh_missing_accuracy: false,
+            skip_build: false,
+            merge: false,
+            publish_s3: false,
+        };
+        let report = run_campaign(&opts).unwrap();
+        assert_eq!(report.models.len(), 2);
+        assert_eq!(report.runtimes.len(), 2);
+        assert_eq!(report.results.len(), 4);
+
+        // Verify Phase 1 (fetch/build/install/configure) completed for both runtimes before any execute,
+        // and Phase 2 ran m1 across both runtimes before m2 across both runtimes.
+        let lines: Vec<String> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        let first_exec_idx = lines.iter().position(|l| l.contains(":execute:")).unwrap();
+        assert!(
+            lines[..first_exec_idx]
+                .iter()
+                .any(|l| l == "rt-b:configure:"),
+            "expected rt-b configure before any execute, got {lines:?}"
+        );
+        let exec_models: Vec<&str> = lines[first_exec_idx..]
+            .iter()
+            .filter_map(|l| l.split(':').nth(2).filter(|_| l.contains(":execute:")))
+            .collect();
+        assert_eq!(exec_models, vec!["m1", "m1", "m2", "m2"]);
+
+        // Verify incremental results.json published after m1 already contained all 2 catalog models + 2 results.
+        assert_eq!(fs::read_to_string(&snapshot_check_path).unwrap(), "2:2");
 
         let _ = fs::remove_dir_all(&root);
     }

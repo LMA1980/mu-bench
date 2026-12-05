@@ -25,10 +25,17 @@ case "${CMD}" in
       -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_C_COMPILER="${CC}" \
       -DCMAKE_CXX_COMPILER="${CXX}" \
+      -DCMAKE_C_FLAGS="-DROW_BLOCK_SIZE=4 -DCOL_BLOCK_SIZE=128 -DPARALLEL_SIZE=4" \
+      -DCMAKE_CXX_FLAGS="-DROW_BLOCK_SIZE=4 -DCOL_BLOCK_SIZE=128 -DPARALLEL_SIZE=4 -include fstream" \
       -DBUILD_SHARED_LIBS=OFF \
-      -DBITNET_RISCV_V=ON \
+      -DBITNET_ARM_TL1=OFF \
+      -DBITNET_X86_TL2=OFF \
       -DGGML_RVV=ON \
       -DGGML_NATIVE=OFF \
+      -DLLAMA_BUILD_COMMON=ON \
+      -DLLAMA_BUILD_TOOLS=ON \
+      -DLLAMA_BUILD_EXAMPLES=ON \
+      -DLLAMA_BUILD_SERVER=ON \
       -DLLAMA_CURL=OFF \
       -DLLAMA_BUILD_TESTS=OFF \
       -DCMAKE_SYSTEM_IGNORE_PATH="/usr/local;/usr/local/lib;/usr/local/include"
@@ -46,7 +53,7 @@ case "${CMD}" in
     mu_detect_cc_cxx
     CC_VER="$("${CC}" --version | head -n1)"
     mu_emit_technical_config "${OUT_DIR}/technical_config.json" "${CC_VER}" \
-      '["-DCMAKE_BUILD_TYPE=Release","-DBITNET_RISCV_V=ON","-DGGML_RVV=ON","-DBUILD_SHARED_LIBS=OFF"]' \
+      '["-DCMAKE_BUILD_TYPE=Release","-DBITNET_ARM_TL1=OFF","-DBITNET_X86_TL2=OFF","-DGGML_RVV=ON","-DGGML_NATIVE=OFF","-DLLAMA_BUILD_COMMON=ON","-DLLAMA_BUILD_TOOLS=ON","-DLLAMA_BUILD_EXAMPLES=ON","-DLLAMA_BUILD_SERVER=ON","-DBUILD_SHARED_LIBS=OFF","-DROW_BLOCK_SIZE=4","-DCOL_BLOCK_SIZE=128","-DPARALLEL_SIZE=4"]' \
       "${MU_BENCH_RUNTIME_FLAGS_JSON:-[]}"
     ;;
   execute)

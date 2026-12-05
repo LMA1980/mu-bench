@@ -80,7 +80,28 @@ mu_resolve_model_gguf() {
 
   if [[ -n "${ollama_tag}" && -n "${model_dir}" ]]; then
     local blob
-    blob="$(python3 - "$model_dir" "$ollama_tag" <<'PY'
+    blob="$(_mu_lookup_ollama_gguf_blob "${model_dir}" "${ollama_tag}" || true)"
+    if [[ -n "${blob}" && -f "${blob}" ]]; then
+      printf '%s\n' "${blob}"
+      return 0
+    fi
+    if [[ "${MU_BENCH_AUTO_PULL:-1}" == "1" && -w "${model_dir}" ]]; then
+      mu_pull_ollama_tag_if_missing "${model_dir}" "${ollama_tag}" || true
+      blob="$(_mu_lookup_ollama_gguf_blob "${model_dir}" "${ollama_tag}" || true)"
+      if [[ -n "${blob}" && -f "${blob}" ]]; then
+        printf '%s\n' "${blob}"
+        return 0
+      fi
+    fi
+  fi
+
+  return 1
+}
+
+_mu_lookup_ollama_gguf_blob() {
+  local model_dir="$1"
+  local ollama_tag="$2"
+  python3 - "$model_dir" "$ollama_tag" <<'PY'
 import json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 tag = sys.argv[2]
@@ -115,14 +136,110 @@ for base in candidates:
                         print(cand)
                         sys.exit(0)
 PY
-)" || true
-    if [[ -n "${blob}" && -f "${blob}" ]]; then
-      printf '%s\n' "${blob}"
-      return 0
-    fi
-  fi
+}
 
-  return 1
+mu_kill_process_tree() {
+  local root_pid="${1:-}"
+  [[ -z "${root_pid}" ]] && return 0
+  python3 - "${root_pid}" <<'PY'
+import os, pathlib, signal, sys, time
+
+root_pid = int(sys.argv[1])
+
+def collect_tree(pid):
+    children = {}
+    for entry in pathlib.Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        p = int(entry.name)
+        try:
+            txt = (entry / "status").read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+        for ln in txt.splitlines():
+            if ln.startswith("PPid:"):
+                ppid = int(ln.split()[1])
+                children.setdefault(ppid, []).append(p)
+                break
+    order = []
+    seen = set()
+    def dfs(cur):
+        if cur in seen:
+            return
+        seen.add(cur)
+        for ch in children.get(cur, ()):
+            dfs(ch)
+        order.append(cur)
+    dfs(pid)
+    return order
+
+for sig, wait_s in ((signal.SIGTERM, 0.5), (signal.SIGKILL, 0.0)):
+    pids = collect_tree(root_pid)
+    alive = False
+    for p in pids:
+        try:
+            os.kill(p, sig)
+            alive = True
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            pass
+    if wait_s > 0 and alive:
+        time.sleep(wait_s)
+PY
+}
+
+mu_pull_ollama_tag_if_missing() {
+  local model_dir="$1"
+  local ollama_tag="$2"
+  local ollama_bin=""
+  for cand in \
+    "/usr/local/bin/ollama" \
+    "${MU_BENCH_STAGE_DIR:-}/bin/ollama" \
+    "$(command -v ollama 2>/dev/null || true)"; do
+    if [[ -n "${cand}" && -x "${cand}" ]]; then
+      ollama_bin="${cand}"
+      break
+    fi
+  done
+  [[ -z "${ollama_bin}" ]] && return 1
+
+  local port
+  port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  OLLAMA_MODELS="${model_dir}" \
+  OLLAMA_HOST="127.0.0.1:${port}" \
+  OLLAMA_VULKAN=0 \
+  GGML_VULKAN=0 \
+    "${ollama_bin}" serve >/dev/null 2>&1 &
+  local pull_pid=$!
+  python3 - "${port}" "${ollama_tag}" <<'PY' || { mu_kill_process_tree "${pull_pid}" || true; wait "${pull_pid}" 2>/dev/null || true; return 1; }
+import json, sys, time, urllib.request
+port, tag = int(sys.argv[1]), sys.argv[2]
+base = f"http://127.0.0.1:{port}"
+ready = False
+for _ in range(60):
+    try:
+        with urllib.request.urlopen(f"{base}/api/tags", timeout=2) as r:
+            if r.status == 200:
+                ready = True
+                break
+    except Exception:
+        time.sleep(0.3)
+if not ready:
+    sys.exit(1)
+req = urllib.request.Request(
+    f"{base}/api/pull",
+    data=json.dumps({"name": tag, "stream": False}).encode("utf-8"),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=1800) as r:
+    body = json.loads(r.read().decode("utf-8", errors="replace"))
+    if body.get("error"):
+        sys.exit(1)
+PY
+  mu_kill_process_tree "${pull_pid}" || true
+  wait "${pull_pid}" 2>/dev/null || true
 }
 
 mu_detect_cc_cxx() {
@@ -180,9 +297,9 @@ mu_run_pinned() {
     if [[ "${ime}" == "true" ]]; then
       extra+=(--ai-thread)
     fi
-    "${pin_bin}" ai-pin --mask "${mask}" "${extra[@]}" -- "$@"
+    exec "${pin_bin}" ai-pin --mask "${mask}" "${extra[@]}" -- "$@"
   else
-    "$@"
+    exec "$@"
   fi
 }
 
@@ -192,7 +309,7 @@ mu_run_with_rss() {
   python3 - "${rss_out}" "$@" <<'PY'
 import os, pathlib, resource, signal, subprocess, sys
 rss_out = pathlib.Path(sys.argv[1])
-timeout_s = int(os.environ.get("MU_BENCH_EXEC_TIMEOUT_SECS", "420"))
+timeout_s = int(os.environ.get("MU_BENCH_EXEC_TIMEOUT_SECS", "1200"))
 proc = subprocess.Popen(sys.argv[2:], start_new_session=True)
 try:
     rc = proc.wait(timeout=timeout_s)

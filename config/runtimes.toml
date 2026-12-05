@@ -211,8 +211,8 @@ branch = "main"
 workflow_dir = "runtimes/bitnet-cpp"
 license = "MIT"
 category = "cpp-ternary"
-compiler_toolchain = "gcc-17 / rva23"
-compile_flags = ["-DBITNET_RISCV_V=ON", "-DBUILD_SHARED_LIBS=OFF"]
+compiler_toolchain = "clang-24 / rva23"
+compile_flags = ["-DBITNET_ARM_TL1=OFF", "-DBITNET_X86_TL2=OFF", "-DGGML_RVV=ON", "-DLLAMA_BUILD_TOOLS=ON", "-DBUILD_SHARED_LIBS=OFF", "-DROW_BLOCK_SIZE=4", "-DCOL_BLOCK_SIZE=128", "-DPARALLEL_SIZE=4"]
 
 [[runtimes.profiles]]
 id = "x100-rvv"
