@@ -37,6 +37,64 @@ pub struct FilterState {
     pub search_query: String,
 }
 
+fn cmp_ascii_case_insensitive(lhs: &str, rhs: &str) -> std::cmp::Ordering {
+    lhs.bytes()
+        .map(|b| b.to_ascii_lowercase())
+        .cmp(rhs.bytes().map(|b| b.to_ascii_lowercase()))
+}
+
+/// Compare two benchmark rows by model name (`display_name`, case-insensitive, then exact and
+/// `model_id`), then by runtime (`runtime_id`, then `profile_id`).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn cmp_model_runtime_key(
+    display_a: &str,
+    model_id_a: &str,
+    runtime_a: &str,
+    profile_a: &str,
+    display_b: &str,
+    model_id_b: &str,
+    runtime_b: &str,
+    profile_b: &str,
+) -> std::cmp::Ordering {
+    cmp_ascii_case_insensitive(display_a, display_b)
+        .then_with(|| display_a.cmp(display_b))
+        .then_with(|| model_id_a.cmp(model_id_b))
+        .then_with(|| cmp_ascii_case_insensitive(runtime_a, runtime_b))
+        .then_with(|| runtime_a.cmp(runtime_b))
+        .then_with(|| cmp_ascii_case_insensitive(profile_a, profile_b))
+        .then_with(|| profile_a.cmp(profile_b))
+}
+
+/// Compare two [`RuntimeModelResult`] rows by model name (`display_name`, then `model_id`),
+/// then by runtime (`runtime_id`, then `profile_id`).
+#[must_use]
+pub fn cmp_model_then_runtime(
+    a: &RuntimeModelResult,
+    b: &RuntimeModelResult,
+) -> std::cmp::Ordering {
+    cmp_model_runtime_key(
+        &a.display_name,
+        &a.model_id,
+        &a.runtime_id,
+        &a.profile_id,
+        &b.display_name,
+        &b.model_id,
+        &b.runtime_id,
+        &b.profile_id,
+    )
+}
+
+/// Filter `(model, runtime, profile)` result rows according to current filter criteria,
+/// sorted by model name then runtime and profile.
+#[must_use]
+pub fn filter_results_sorted<'a>(
+    filter: &FilterState,
+    report: &'a BatchReport,
+) -> Vec<&'a RuntimeModelResult> {
+    filter.filter_results(report)
+}
+
 impl FilterState {
     /// Construct initial state from a [`BatchIndex`] and loaded [`BatchReport`],
     /// defaulting to the latest batch and **all** runtimes selected.
@@ -94,11 +152,12 @@ impl FilterState {
             .collect()
     }
 
-    /// Filter `(model, runtime, profile)` result rows according to current filter criteria.
+    /// Filter `(model, runtime, profile)` result rows according to current filter criteria,
+    /// sorted by model name (`display_name`), then runtime (`runtime_id`), then profile.
     #[must_use]
     pub fn filter_results<'a>(&self, report: &'a BatchReport) -> Vec<&'a RuntimeModelResult> {
         let query = self.search_query.trim().to_ascii_lowercase();
-        report
+        let mut rows: Vec<&'a RuntimeModelResult> = report
             .results
             .iter()
             .filter(|res| {
@@ -140,6 +199,8 @@ impl FilterState {
                 }
                 true
             })
-            .collect()
+            .collect();
+        rows.sort_by(|a, b| cmp_model_then_runtime(a, b));
+        rows
     }
 }
