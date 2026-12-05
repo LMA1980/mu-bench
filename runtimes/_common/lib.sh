@@ -174,12 +174,23 @@ mu_run_with_rss() {
   local rss_out="$1"
   shift
   python3 - "${rss_out}" "$@" <<'PY'
-import pathlib, resource, subprocess, sys
+import os, pathlib, resource, signal, subprocess, sys
 rss_out = pathlib.Path(sys.argv[1])
-proc = subprocess.run(sys.argv[2:])
+timeout_s = int(os.environ.get("MU_BENCH_EXEC_TIMEOUT_SECS", "420"))
+proc = subprocess.Popen(sys.argv[2:], start_new_session=True)
+try:
+    rc = proc.wait(timeout=timeout_s)
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()
+    sys.stderr.write(f"execution timed out after {timeout_s}s\n")
+    rc = 124
 ru = resource.getrusage(resource.RUSAGE_CHILDREN)
 rss_out.write_text(f"Maximum resident set size (kbytes): {int(ru.ru_maxrss)}\n", encoding="utf-8")
-sys.exit(proc.returncode)
+sys.exit(rc)
 PY
 }
 
