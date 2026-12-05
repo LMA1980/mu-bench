@@ -2,7 +2,7 @@
 
 use mu_bench_schema::{
     BatchComparison, BatchReport, ComparisonTransition, FilterState, ResultStatus,
-    RuntimeBuildRecord, RuntimeModelResult,
+    RuntimeBuildRecord, RuntimeModelResult, cmp_model_runtime_key,
 };
 
 /// Active navigation tab in the benchmark portal.
@@ -166,14 +166,15 @@ pub const fn transition_badge(transition: ComparisonTransition) -> (&'static str
     }
 }
 
-/// Filter a [`BatchComparison`] by active [`FilterState`].
+/// Filter a [`BatchComparison`] by active [`FilterState`], sorted by model name then runtime.
 #[must_use]
 pub fn filter_comparison<'a>(
     cmp: &'a BatchComparison,
     filter: &FilterState,
 ) -> Vec<&'a mu_bench_schema::ModelRegressionDelta> {
     let q = filter.search_query.trim().to_ascii_lowercase();
-    cmp.deltas
+    let mut rows: Vec<&'a mu_bench_schema::ModelRegressionDelta> = cmp
+        .deltas
         .iter()
         .filter(|d| filter.selected_runtimes.contains(&d.runtime_id))
         .filter(|d| {
@@ -182,7 +183,20 @@ pub fn filter_comparison<'a>(
                 || d.display_name.to_ascii_lowercase().contains(&q)
                 || d.runtime_id.to_ascii_lowercase().contains(&q)
         })
-        .collect()
+        .collect();
+    rows.sort_by(|a, b| {
+        cmp_model_runtime_key(
+            &a.display_name,
+            &a.model_id,
+            &a.runtime_id,
+            &a.profile_id,
+            &b.display_name,
+            &b.model_id,
+            &b.runtime_id,
+            &b.profile_id,
+        )
+    });
+    rows
 }
 
 /// Compute normalized percentage bar width (`0..=100`) for stage visualization.

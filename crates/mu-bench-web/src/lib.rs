@@ -10,13 +10,16 @@ mod tests {
     use std::collections::BTreeMap;
 
     use mu_bench_schema::{
-        BatchIndex, BatchReport, BatchSummary, ComputeStageMetrics, DecodeStageMetrics,
-        FilterState, HardwareTargetSummary, LoadStageMetrics, PrefillStageMetrics, ResultStatus,
+        BatchComparison, BatchIndex, BatchReport, BatchSummary, ComparisonTransition,
+        ComputeStageMetrics, DecodeStageMetrics, FilterState, HardwareTargetSummary,
+        LoadStageMetrics, ModelRegressionDelta, PrefillStageMetrics, ResultStatus,
         RuntimeBuildRecord, RuntimeModelResult, SourceProvenance, StageSplitMetrics, StatSummary,
         TechnicalConfig, WorkflowTiming,
     };
 
-    use crate::view_model::{bar_pct, compute_runtime_kpis, format_duration_ms, status_badge};
+    use crate::view_model::{
+        bar_pct, compute_runtime_kpis, filter_comparison, format_duration_ms, status_badge,
+    };
 
     #[test]
     fn kpis_and_formatting_work_under_miri() {
@@ -106,5 +109,57 @@ mod tests {
         assert_eq!(format_duration_ms(65_000), "1.1m (65.0s)");
         assert_eq!(status_badge(ResultStatus::Supported), ("SUPPORTED", "ok"));
         assert!((bar_pct(50.0, 100.0) - 50.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn filter_comparison_sorts_by_model_then_runtime_under_miri() {
+        let cmp = BatchComparison {
+            current_batch_id: "2026-12".to_string(),
+            baseline_batch_id: "2026-11".to_string(),
+            deltas: vec![
+                ModelRegressionDelta {
+                    model_id: "qwen3:0.6b".to_string(),
+                    display_name: "Qwen3-0.6B".to_string(),
+                    runtime_id: "rt-b".to_string(),
+                    profile_id: "x100".to_string(),
+                    current_status: ResultStatus::Supported,
+                    baseline_status: ResultStatus::Supported,
+                    current_decode_tps: Some(20.0),
+                    baseline_decode_tps: Some(18.0),
+                    decode_delta_pct: Some(11.1),
+                    current_prefill_tps: Some(80.0),
+                    baseline_prefill_tps: Some(75.0),
+                    prefill_delta_pct: Some(6.7),
+                    ttft_delta_pct: Some(-5.0),
+                    rss_delta_pct: Some(0.0),
+                    transition: ComparisonTransition::Improved,
+                },
+                ModelRegressionDelta {
+                    model_id: "llama3.2:1b".to_string(),
+                    display_name: "Llama-3.2-1B".to_string(),
+                    runtime_id: "rt-a".to_string(),
+                    profile_id: "x100".to_string(),
+                    current_status: ResultStatus::Supported,
+                    baseline_status: ResultStatus::Supported,
+                    current_decode_tps: Some(10.0),
+                    baseline_decode_tps: Some(10.0),
+                    decode_delta_pct: Some(0.0),
+                    current_prefill_tps: Some(40.0),
+                    baseline_prefill_tps: Some(40.0),
+                    prefill_delta_pct: Some(0.0),
+                    ttft_delta_pct: Some(0.0),
+                    rss_delta_pct: Some(0.0),
+                    transition: ComparisonTransition::Stable,
+                },
+            ],
+            ..BatchComparison::default()
+        };
+        let mut multi_filter = FilterState::default();
+        multi_filter.selected_runtimes.insert("rt-a".to_string());
+        multi_filter.selected_runtimes.insert("rt-b".to_string());
+        let sorted_deltas = filter_comparison(&cmp, &multi_filter);
+        assert_eq!(sorted_deltas.len(), 2);
+        assert_eq!(sorted_deltas[0].model_id, "llama3.2:1b");
+        assert_eq!(sorted_deltas[1].model_id, "qwen3:0.6b");
     }
 }

@@ -303,6 +303,10 @@ a:hover {
   white-space: nowrap;
 }
 
+.data-table tr.model-group-start td {
+  border-top: 2px solid rgba(88, 166, 255, 0.35);
+}
+
 .cell-main {
   font-weight: 600;
 }

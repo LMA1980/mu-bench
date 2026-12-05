@@ -525,7 +525,15 @@ pub fn App() -> impl IntoView {
                         PortalTab::Stages => {
                             let rows_view = filtered_rows
                                 .iter()
-                                .map(|r| {
+                                .enumerate()
+                                .map(|(idx, r)| {
+                                    let is_new_model_group =
+                                        idx > 0 && filtered_rows[idx - 1].model_id != r.model_id;
+                                    let row_class = if is_new_model_group {
+                                        "model-group-start"
+                                    } else {
+                                        ""
+                                    };
                                     let (badge_txt, badge_cls) = status_badge(r.status);
                                     let (load_txt, rss_txt, ttft_txt, pref_txt, pref_pct, bw_txt, gops_txt, tpot_txt, dec_txt, dec_pct) =
                                         match &r.stages {
@@ -557,7 +565,7 @@ pub fn App() -> impl IntoView {
                                     };
                                     let diag_txt = r.diagnostic.clone().unwrap_or_default();
                                     view! {
-                                        <tr>
+                                        <tr class=row_class>
                                             <td>
                                                 <div class="cell-main">{r.display_name.clone()}</div>
                                                 <div class="cell-sub">{format!("W{} · {} · {} · {:.2} GiB", r.wave, r.architecture, r.quantization, r.size_gib)}</div>
