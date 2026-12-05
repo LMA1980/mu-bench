@@ -48,6 +48,8 @@ enum Commands {
         #[arg(long)]
         resume: bool,
         #[arg(long)]
+        merge: bool,
+        #[arg(long)]
         publish_s3: bool,
     },
     /// Pin thread affinity (with conditional `/proc/set_ai_thread`) and exec target command.
@@ -96,6 +98,7 @@ fn main() -> Result<()> {
             wave,
             repeats,
             resume,
+            merge,
             publish_s3,
         } => {
             let bid = batch_id.unwrap_or_else(|| Utc::now().format("%Y-%m").to_string());
@@ -108,6 +111,7 @@ fn main() -> Result<()> {
                 wave_filter: wave,
                 repeats,
                 resume,
+                merge,
                 publish_s3,
             };
             let report = orchestrator::run_campaign(&opts)?;
