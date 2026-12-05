@@ -27,7 +27,10 @@ mu_emit_git_provenance() {
   local branch="$3"
   local out_json="$4"
   local lock_rel="${5:-}"
-  local companions_json="${6:-{}}"
+  local companions_json="${6:-}"
+  if [[ -z "${companions_json}" ]]; then
+    companions_json="{}"
+  fi
 
   local sha short_sha ts clean_url tree_url archive_url
   sha="$(git -C "${src_dir}" rev-parse HEAD)"
@@ -103,15 +106,18 @@ PY
 }
 
 mu_detect_cc_cxx() {
-  if [[ -x "/opt/gcc-17/bin/gcc" && -x "/opt/gcc-17/bin/g++" ]]; then
-    export CC="/opt/gcc-17/bin/gcc"
-    export CXX="/opt/gcc-17/bin/g++"
-  elif [[ -x "/opt/llvm-24/bin/clang" && -x "/opt/llvm-24/bin/clang++" ]]; then
+  if [[ -x "/opt/llvm-24/bin/clang" && -x "/opt/llvm-24/bin/clang++" ]]; then
     export CC="/opt/llvm-24/bin/clang"
     export CXX="/opt/llvm-24/bin/clang++"
+  elif command -v gcc >/dev/null 2>&1 && command -v g++ >/dev/null 2>&1; then
+    export CC="$(command -v gcc)"
+    export CXX="$(command -v g++)"
+  elif [[ -x "/opt/gcc-17/bin/gcc" && -x "/opt/gcc-17/bin/g++" ]]; then
+    export CC="/opt/gcc-17/bin/gcc"
+    export CXX="/opt/gcc-17/bin/g++"
   else
-    export CC="${CC:-gcc}"
-    export CXX="${CXX:-g++}"
+    export CC="${CC:-cc}"
+    export CXX="${CXX:-c++}"
   fi
 }
 
