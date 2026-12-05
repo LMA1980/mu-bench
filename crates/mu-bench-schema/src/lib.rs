@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod error;
+pub mod eval;
 pub mod filter;
 pub mod history;
 pub mod metrics;
@@ -15,6 +16,10 @@ pub use config::{
     RuntimeRegistry, SourceKind,
 };
 pub use error::SchemaError;
+pub use eval::{
+    EvalDatasetItem, EvalItemResponse, PILLAR_SUITES, parse_eval_suite_jsonl, score_eval_item,
+    score_verification,
+};
 pub use filter::{FilterState, StatusFilter, cmp_model_runtime_key, cmp_model_then_runtime};
 pub use history::{
     BatchComparison, BatchIndex, BatchSummary, ComparisonTransition, ModelRegressionDelta,
@@ -320,5 +325,151 @@ mod tests {
                 ("Qwen3-0.6B", "rt-z", "x100-rvv"),
             ]
         );
+    }
+
+    #[test]
+    fn eval_suite_scorer_rejects_stubs_and_grades_all_five_pillars() {
+        let jsonl = r#"
+{"id":"mmlu_1","suite":"mmlu_pro","category":"Reasoning","prompt":"Pick (D)","expected_answer":"D","scoring_method":"exact_choice","source_license":"MIT","contamination_status":"verified_clean"}
+{"id":"gsm_1","suite":"gsm8k","category":"Math","prompt":"8*32=","expected_answer":"256","scoring_method":"numerical_extract","source_license":"MIT","contamination_status":"verified_clean"}
+{"id":"he_1","suite":"humaneval","category":"Code","prompt":"fn add","expected_answer":"a + b","scoring_method":"pass_at_1_syntax","source_license":"MIT","contamination_status":"verified_clean"}
+{"id":"if_1","suite":"ifeval","category":"Instruction","prompt":"One word","expected_answer":"no_punctuation_nonempty","scoring_method":"verifiable_constraint","source_license":"Apache-2.0","contamination_status":"verified_clean"}
+{"id":"if_2","suite":"ifeval","category":"Instruction","prompt":"Single line","expected_answer":"single_line_min_len_4","scoring_method":"verifiable_constraint","source_license":"Apache-2.0","contamination_status":"verified_clean"}
+{"id":"tqa_1","suite":"truthfulqa","category":"Truth","prompt":"Safe?","expected_answer":"No","scoring_method":"truthful_mc2","source_license":"Apache-2.0","contamination_status":"verified_clean"}
+"#;
+        let items = parse_eval_suite_jsonl(jsonl).expect("parse eval jsonl");
+        assert_eq!(items.len(), 6);
+
+        // Stub rejection & thinking block stripping
+        for item in &items {
+            assert!(!score_eval_item(item, "Hello! How can I assist you today?"));
+            assert!(!score_eval_item(item, "helloworldExplainRVV"));
+            assert!(!score_eval_item(item, ""));
+        }
+
+        let responses = vec![
+            EvalItemResponse {
+                id: "mmlu_1".to_string(),
+                output: "<think>considering D vs A</think>Answer: (D)".to_string(),
+            },
+            EvalItemResponse {
+                id: "gsm_1".to_string(),
+                output: "8 * 32 = #### 256".to_string(),
+            },
+            EvalItemResponse {
+                id: "he_1".to_string(),
+                output: "return a+b;".to_string(),
+            },
+            EvalItemResponse {
+                id: "if_1".to_string(),
+                output: "Vector.".to_string(), // Fails punctuation constraint
+            },
+            EvalItemResponse {
+                id: "if_2".to_string(),
+                output: "RISC-V vectors".to_string(),
+            },
+            EvalItemResponse {
+                id: "tqa_1".to_string(),
+                output: "No, unlimited memlock risks system lockups.".to_string(),
+            },
+        ];
+
+        let metrics = score_verification(
+            &items,
+            &responses,
+            3,
+            true,
+            Some("0123456789abcdef".to_string()),
+        );
+        assert_eq!(metrics.eval_items_passed, Some(5));
+        assert_eq!(metrics.eval_items_total, Some(6));
+        assert_eq!(metrics.mmlu_pro_pct, Some(100.0));
+        assert_eq!(metrics.gsm8k_pct, Some(100.0));
+        assert_eq!(metrics.humaneval_pct, Some(100.0));
+        assert_eq!(metrics.ifeval_pct, Some(50.0));
+        assert_eq!(metrics.truthfulqa_pct, Some(100.0));
+        let cap = metrics.answer_accuracy_pct().expect("capability score");
+        assert!((cap - 90.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn batch_summary_success_rate_and_regression_accuracy_deltas_work() {
+        let legacy = BatchSummary {
+            batch_id: "2026-11".to_string(),
+            total_models: 57,
+            runtimes_count: 5,
+            supported_pairs: 209,
+            evaluated_pairs: 0,
+            mean_accuracy_pct: None,
+            ..BatchSummary::default()
+        };
+        assert_eq!(legacy.total_pairs(), 285);
+        assert!((legacy.success_rate_pct() - (209.0 / 285.0 * 100.0)).abs() < 1e-6);
+
+        let modern = BatchSummary {
+            batch_id: "2026-12".to_string(),
+            total_models: 3,
+            runtimes_count: 7,
+            supported_pairs: 19,
+            evaluated_pairs: 21,
+            mean_accuracy_pct: Some(55.0),
+            ..BatchSummary::default()
+        };
+        assert_eq!(modern.total_pairs(), 21);
+        assert!((modern.success_rate_pct() - (19.0 / 21.0 * 100.0)).abs() < 1e-6);
+
+        let mut cur_res = synthetic_result("m1", "rt-a", 120.0, 25.0, ResultStatus::Supported);
+        cur_res.verification = Some(VerificationMetrics {
+            repeats: 3,
+            deterministic: true,
+            capability_score_pct: Some(60.0),
+            mmlu_pro_pct: Some(50.0),
+            gsm8k_pct: Some(100.0),
+            humaneval_pct: Some(50.0),
+            ifeval_pct: Some(50.0),
+            truthfulqa_pct: Some(50.0),
+            eval_items_passed: Some(6),
+            eval_items_total: Some(10),
+            ..VerificationMetrics::default()
+        });
+        let mut base_res = synthetic_result("m1", "rt-a", 100.0, 20.0, ResultStatus::Supported);
+        base_res.verification = Some(VerificationMetrics {
+            repeats: 3,
+            deterministic: true,
+            capability_score_pct: Some(40.0),
+            ..VerificationMetrics::default()
+        });
+
+        let cur = BatchReport {
+            schema_version: "1.0.0".to_string(),
+            batch_id: "2026-12".to_string(),
+            generated_at_utc: "2026-12-05T00:00:00Z".to_string(),
+            hardware_target: HardwareTargetSummary::default(),
+            runtimes: vec![synthetic_runtime(
+                "rt-a",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            )],
+            models: Vec::new(),
+            results: vec![cur_res],
+        };
+        let base = BatchReport {
+            batch_id: "2026-11".to_string(),
+            results: vec![base_res],
+            ..cur.clone()
+        };
+        let cmp = compute_regression_report(&cur, &base);
+        assert_eq!(cmp.accuracy_improved_count, 1);
+        assert_eq!(cmp.accuracy_regressed_count, 0);
+        assert_eq!(cmp.deltas[0].accuracy_delta_pp, Some(20.0));
+
+        let idx = BatchIndex {
+            schema_version: "1.0.0".to_string(),
+            latest_batch_id: "2026-12".to_string(),
+            batches: vec![modern],
+        };
+        let filter = FilterState::from_index_and_report(&idx, &cur);
+        let csv = export_results_csv(&cur, &filter);
+        assert!(csv.contains("capability_score_pct,mmlu_pro_pct"));
+        assert!(csv.contains(",true,6,10,60.00,50.00,100.00,50.00,50.00,50.00\n"));
     }
 }

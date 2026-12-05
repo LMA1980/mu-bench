@@ -32,10 +32,14 @@ case "${CMD}" in
       -DLLAMA_BUILD_TESTS=OFF \
       -DCMAKE_SYSTEM_IGNORE_PATH="/usr/local;/usr/local/lib;/usr/local/include"
     cmake --build "${BUILD_DIR}" --target llama-bench llama-cli -j "$(nproc)"
+    cmake --build "${BUILD_DIR}" --target llama-server -j "$(nproc)" || true
     ;;
   install)
     install -m 755 "${BUILD_DIR}/bin/llama-bench" "${STAGE_DIR}/bin/llama-bench"
     install -m 755 "${BUILD_DIR}/bin/llama-cli" "${STAGE_DIR}/bin/llama-cli"
+    if [[ -x "${BUILD_DIR}/bin/llama-server" ]]; then
+      install -m 755 "${BUILD_DIR}/bin/llama-server" "${STAGE_DIR}/bin/llama-server"
+    fi
     ;;
   configure)
     mu_detect_cc_cxx
@@ -78,9 +82,12 @@ if stdout_p.is_file() and stdout_p.read_text(encoding="utf-8", errors="replace")
         payload = None
 out_p.write_text(json.dumps({"exit_code": rc, "peak_rss_mib": rss_kb / 1024.0, "payload": payload, "stderr": err}, indent=2), encoding="utf-8")
 PY
+    if [[ "${RC}" -eq 0 ]]; then
+      mu_eval_llama_cpp "${MODEL_FILE}" "${STAGE_DIR}" "${OUT_DIR}" "${MU_BENCH_THREADS:-8}" "${MU_BENCH_REPEATS:-3}" || true
+    fi
     ;;
   measure)
-    python3 - "${OUT_DIR}/raw_exec.json" "${OUT_DIR}/stage_metrics.json" "${MU_BENCH_SIZE_GIB:-0}" "${MU_BENCH_ACTIVE_PARAMS_B:-0}" "${MU_BENCH_PROMPT_TOKENS:-128}" "${MU_BENCH_GEN_TOKENS:-64}" "${MU_BENCH_REPEATS:-3}" <<'PY'
+    python3 - "${OUT_DIR}/raw_exec.json" "${OUT_DIR}/stage_metrics.json" "${MU_BENCH_SIZE_GIB:-0}" "${MU_BENCH_ACTIVE_PARAMS_B:-0}" "${MU_BENCH_PROMPT_TOKENS:-128}" "${MU_BENCH_GEN_TOKENS:-64}" "${MU_BENCH_REPEATS:-3}" "${OUT_DIR}/verification.json" <<'PY'
 import json, pathlib, sys
 raw = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 out_p = pathlib.Path(sys.argv[2])
@@ -89,6 +96,7 @@ active_b = float(sys.argv[4])
 p_tok = int(sys.argv[5])
 g_tok = int(sys.argv[6])
 repeats = int(sys.argv[7])
+verif_p = pathlib.Path(sys.argv[8])
 
 if raw.get("status") == "skipped":
     out_p.write_text(json.dumps({"status": "skipped", "diagnostic": raw.get("diagnostic")}), encoding="utf-8")
@@ -127,6 +135,13 @@ gops = 2.0 * active_b * pref_mean if active_b > 0 and pref_mean > 0 else 0.0
 def stat(m, s=0.0):
     return {"mean": m, "stddev": s, "min": max(0.0, m - s), "max": m + s, "p50": m, "p95": m + s, "samples": repeats}
 
+verif = None
+if verif_p.is_file():
+    try:
+        verif = json.loads(verif_p.read_text(encoding="utf-8"))
+    except Exception:
+        verif = None
+
 doc = {
     "status": "supported",
     "diagnostic": None,
@@ -136,7 +151,7 @@ doc = {
         "compute": {"forward_ms_per_token": tpot, "effective_mem_bw_gbps": bw, "estimated_gops": gops, "encode_latency_ms": None, "items_per_s": None},
         "decode": {"generated_tokens": g_tok, "decode_ms": stat(dec_ms, dec_ms_std), "tpot_ms": stat(tpot), "decode_tok_per_s": stat(dec_mean, dec_std)},
     },
-    "verification": None,
+    "verification": verif,
 }
 out_p.write_text(json.dumps(doc, indent=2), encoding="utf-8")
 PY

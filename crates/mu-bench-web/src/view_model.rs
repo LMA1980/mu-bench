@@ -2,21 +2,46 @@
 
 use mu_bench_schema::{
     BatchComparison, BatchReport, ComparisonTransition, FilterState, ResultStatus,
-    RuntimeBuildRecord, RuntimeModelResult, cmp_model_runtime_key,
+    RuntimeBuildRecord, RuntimeModelResult, VerificationMetrics, cmp_model_runtime_key,
 };
 
 /// Active navigation tab in the benchmark portal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PortalTab {
-    /// Stage-split (`Load · Prefill · Compute · Decode`) table & SVG charts.
+    /// Stage-split (`Load · Prefill · Compute · Decode`) table & accuracy summary.
     #[default]
     Stages,
+    /// Five-pillar open-source answer accuracy & greedy determinism matrix.
+    Accuracy,
     /// Monthly improvements vs. regressions across batches.
     History,
     /// Source provenance, technical configurations, and reproduction commands.
     Reproduce,
     /// Raw JSON/CSV downloads and lockfile inspector.
     RawData,
+}
+
+/// Filtered batch-level overview KPI summary (execution success, accuracy, determinism).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BatchOverviewKpi {
+    /// Total filtered `(model, runtime, profile)` cells.
+    pub evaluated_cells: usize,
+    /// Cells with `Supported` status.
+    pub supported_cells: usize,
+    /// Cells that were refused, unsupported, skipped, or failed.
+    pub refused_or_failed_cells: usize,
+    /// Percentage of evaluated cells with `Supported` status (`0..=100`).
+    pub success_rate_pct: f64,
+    /// Number of supported cells with populated answer accuracy scores.
+    pub scored_cells: usize,
+    /// Arithmetic mean answer accuracy across `scored_cells`.
+    pub mean_accuracy_pct: Option<f64>,
+    /// Median answer accuracy across `scored_cells`.
+    pub median_accuracy_pct: Option<f64>,
+    /// Number of verified cells whose greedy `T=0` repeats matched deterministically.
+    pub deterministic_cells: usize,
+    /// Number of supported cells with a `verification` payload.
+    pub verified_cells: usize,
 }
 
 /// Summary KPI metrics for one `(runtime_id, profile_id)` inside a batch.
@@ -38,6 +63,16 @@ pub struct RuntimeKpi {
     pub supported_count: usize,
     /// Total evaluated models.
     pub total_count: usize,
+    /// Percentage of evaluated models supported cleanly (`0..=100`).
+    pub success_rate_pct: f64,
+    /// Mean 5-pillar answer accuracy percentage across supported scored models.
+    pub mean_accuracy_pct: Option<f64>,
+    /// Median 5-pillar answer accuracy percentage across supported scored models.
+    pub median_accuracy_pct: Option<f64>,
+    /// Count of supported models verified deterministic at `T=0`.
+    pub deterministic_count: usize,
+    /// Count of supported models with verification records.
+    pub verified_count: usize,
     /// Median decode throughput (`tok/s`).
     pub median_decode_tps: f64,
     /// Median prefill throughput (`tok/s`).
@@ -48,6 +83,57 @@ pub struct RuntimeKpi {
     pub build_install_s: f64,
     /// Pure runtime-only duration in seconds.
     pub runtime_only_s: f64,
+}
+
+/// Compute aggregate execution success, answer accuracy, and determinism KPIs for filtered rows.
+#[must_use]
+pub fn compute_batch_overview(rows: &[RuntimeModelResult]) -> BatchOverviewKpi {
+    let evaluated_cells = rows.len();
+    let supported_cells = rows.iter().filter(|r| r.status.is_supported()).count();
+    let refused_or_failed_cells = evaluated_cells.saturating_sub(supported_cells);
+    let success_rate_pct = if evaluated_cells == 0 {
+        0.0
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        let pct = (supported_cells as f64 / evaluated_cells as f64) * 100.0;
+        pct
+    };
+
+    let mut accs: Vec<f64> = rows
+        .iter()
+        .filter(|r| r.status.is_supported())
+        .filter_map(|r| {
+            r.verification
+                .as_ref()
+                .and_then(VerificationMetrics::answer_accuracy_pct)
+        })
+        .collect();
+    let scored_cells = accs.len();
+    let mean_accuracy_pct = mean_opt(&accs);
+    let median_accuracy_pct = median_opt(&mut accs);
+
+    let verified_cells = rows
+        .iter()
+        .filter(|r| r.status.is_supported() && r.verification.is_some())
+        .count();
+    let deterministic_cells = rows
+        .iter()
+        .filter(|r| {
+            r.status.is_supported() && r.verification.as_ref().is_some_and(|v| v.deterministic)
+        })
+        .count();
+
+    BatchOverviewKpi {
+        evaluated_cells,
+        supported_cells,
+        refused_or_failed_cells,
+        success_rate_pct,
+        scored_cells,
+        mean_accuracy_pct,
+        median_accuracy_pct,
+        deterministic_cells,
+        verified_cells,
+    }
 }
 
 /// Compute summary KPI cards for each selected runtime/profile.
@@ -72,6 +158,32 @@ fn build_runtime_kpi(rt: &RuntimeBuildRecord, report: &BatchReport) -> RuntimeKp
         .copied()
         .filter(|r| r.status.is_supported())
         .collect();
+    let success_rate_pct = if total_count == 0 {
+        0.0
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        let pct = (supported.len() as f64 / total_count as f64) * 100.0;
+        pct
+    };
+
+    let mut accs: Vec<f64> = supported
+        .iter()
+        .filter_map(|r| {
+            r.verification
+                .as_ref()
+                .and_then(VerificationMetrics::answer_accuracy_pct)
+        })
+        .collect();
+    let mean_accuracy_pct = mean_opt(&accs);
+    let median_accuracy_pct = median_opt(&mut accs);
+    let verified_count = supported
+        .iter()
+        .filter(|r| r.verification.is_some())
+        .count();
+    let deterministic_count = supported
+        .iter()
+        .filter(|r| r.verification.as_ref().is_some_and(|v| v.deterministic))
+        .count();
 
     let mut decs: Vec<f64> = supported
         .iter()
@@ -102,11 +214,67 @@ fn build_runtime_kpi(rt: &RuntimeBuildRecord, report: &BatchReport) -> RuntimeKp
         tree_url: rt.provenance.tree_url.clone(),
         supported_count: supported.len(),
         total_count,
+        success_rate_pct,
+        mean_accuracy_pct,
+        median_accuracy_pct,
+        deterministic_count,
+        verified_count,
         median_decode_tps: median(&mut decs),
         median_prefill_tps: median(&mut prefs),
         peak_bw_gbps: peak_bw,
         build_install_s,
         runtime_only_s,
+    }
+}
+
+/// Format compact 5-pillar summary (`R:.. M:.. C:.. I:.. T:..%`) and tooltip text.
+#[must_use]
+pub fn format_pillar_summary(v: &VerificationMetrics) -> Option<(String, String)> {
+    let pillars = [
+        ("R", "MMLU-Pro", v.mmlu_pro_pct),
+        ("M", "GSM8K", v.gsm8k_pct),
+        ("C", "HumanEval", v.humaneval_pct),
+        ("I", "IFEval", v.ifeval_pct),
+        ("T", "TruthfulQA", v.truthfulqa_pct),
+    ];
+    if pillars.iter().all(|(_, _, val)| val.is_none()) {
+        return None;
+    }
+    let compact_parts: Vec<String> = pillars
+        .iter()
+        .map(|(k, _, val)| match val {
+            Some(p) => format!("{k}:{p:.0}"),
+            None => format!("{k}:—"),
+        })
+        .collect();
+    let tip_parts: Vec<String> = pillars
+        .iter()
+        .map(|(_, full, val)| match val {
+            Some(p) => format!("{full}: {p:.1}%"),
+            None => format!("{full}: —"),
+        })
+        .collect();
+    Some((
+        format!("{}%", compact_parts.join(" ")),
+        tip_parts.join(" · "),
+    ))
+}
+
+fn mean_opt(vals: &[f64]) -> Option<f64> {
+    if vals.is_empty() {
+        None
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        let denom = vals.len() as f64;
+        Some(vals.iter().sum::<f64>() / denom)
+    }
+}
+
+fn median_opt(vals: &mut [f64]) -> Option<f64> {
+    if vals.is_empty() {
+        None
+    } else {
+        Some(median(vals))
     }
 }
 

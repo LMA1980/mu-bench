@@ -180,16 +180,22 @@ pub fn parse_benchmarks_markdown(
                         ),
                     },
                 };
-                let verification = cap.map(|c| VerificationMetrics {
-                    repeats: 3,
-                    deterministic: true,
-                    greedy_token_digest: None,
-                    capability_score_pct: Some(c.composite),
-                    mmlu_pro_pct: Some(c.mmlu),
-                    gsm8k_pct: Some(c.gsm8k),
-                    humaneval_pct: Some(c.humaneval),
-                    ifeval_pct: Some(c.ifeval),
-                    truthfulqa_pct: Some(c.truthfulqa),
+                let verification = cap.map(|c| {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let passed = ((c.composite / 100.0) * 25.0).round().clamp(0.0, 25.0) as u32;
+                    VerificationMetrics {
+                        repeats: 3,
+                        deterministic: true,
+                        greedy_token_digest: None,
+                        capability_score_pct: Some(c.composite),
+                        mmlu_pro_pct: Some(c.mmlu),
+                        gsm8k_pct: Some(c.gsm8k),
+                        humaneval_pct: Some(c.humaneval),
+                        ifeval_pct: Some(c.ifeval),
+                        truthfulqa_pct: Some(c.truthfulqa),
+                        eval_items_passed: Some(passed),
+                        eval_items_total: Some(25),
+                    }
                 });
                 results.push(RuntimeModelResult {
                     model_id: model.id.clone(),

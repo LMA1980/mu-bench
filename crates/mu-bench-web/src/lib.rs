@@ -14,15 +14,15 @@ mod tests {
         ComputeStageMetrics, DecodeStageMetrics, FilterState, HardwareTargetSummary,
         LoadStageMetrics, ModelRegressionDelta, PrefillStageMetrics, ResultStatus,
         RuntimeBuildRecord, RuntimeModelResult, SourceProvenance, StageSplitMetrics, StatSummary,
-        TechnicalConfig, WorkflowTiming,
+        TechnicalConfig, VerificationMetrics, WorkflowTiming,
     };
 
     use crate::view_model::{
-        bar_pct, compute_runtime_kpis, filter_comparison, format_duration_ms, status_badge,
+        bar_pct, compute_batch_overview, compute_runtime_kpis, filter_comparison,
+        format_duration_ms, format_pillar_summary, status_badge,
     };
 
-    #[test]
-    fn kpis_and_formatting_work_under_miri() {
+    fn sample_runtime_and_result() -> (RuntimeBuildRecord, RuntimeModelResult) {
         let rt = RuntimeBuildRecord {
             runtime_id: "llama-cpp-spacemit".to_string(),
             display_name: "llama.cpp (SpacemiT)".to_string(),
@@ -79,9 +79,27 @@ mod tests {
                     decode_tok_per_s: StatSummary::from_samples(&[40.0]),
                 },
             }),
-            verification: None,
+            verification: Some(VerificationMetrics {
+                repeats: 3,
+                deterministic: true,
+                greedy_token_digest: Some("0123456789abcdef".to_string()),
+                capability_score_pct: Some(50.0),
+                mmlu_pro_pct: Some(20.0),
+                gsm8k_pct: Some(40.0),
+                humaneval_pct: Some(60.0),
+                ifeval_pct: Some(50.0),
+                truthfulqa_pct: Some(80.0),
+                eval_items_passed: Some(5),
+                eval_items_total: Some(10),
+            }),
             run_timing: WorkflowTiming::default(),
         };
+        (rt, res)
+    }
+
+    #[test]
+    fn kpis_and_formatting_work_under_miri() {
+        let (rt, res) = sample_runtime_and_result();
         let report = BatchReport {
             schema_version: "1.0.0".to_string(),
             batch_id: "2026-12".to_string(),
@@ -89,7 +107,7 @@ mod tests {
             hardware_target: HardwareTargetSummary::default(),
             runtimes: vec![rt],
             models: Vec::new(),
-            results: vec![res],
+            results: vec![res.clone()],
         };
         let index = BatchIndex {
             schema_version: "1.0.0".to_string(),
@@ -104,11 +122,43 @@ mod tests {
         let kpis = compute_runtime_kpis(&report, &filter);
         assert_eq!(kpis.len(), 1);
         assert!((kpis[0].median_decode_tps - 40.0).abs() < 1e-6);
+        assert!((kpis[0].success_rate_pct - 100.0).abs() < 1e-6);
+        assert_eq!(kpis[0].mean_accuracy_pct, Some(50.0));
+        assert_eq!(kpis[0].median_accuracy_pct, Some(50.0));
+        assert_eq!(kpis[0].deterministic_count, 1);
+        assert_eq!(kpis[0].verified_count, 1);
         assert!((kpis[0].build_install_s - 60.5).abs() < 1e-6);
         assert!((kpis[0].runtime_only_s - 15.0).abs() < 1e-6);
         assert_eq!(format_duration_ms(65_000), "1.1m (65.0s)");
         assert_eq!(status_badge(ResultStatus::Supported), ("SUPPORTED", "ok"));
         assert!((bar_pct(50.0, 100.0) - 50.0).abs() < 1e-6);
+
+        let overview = compute_batch_overview(std::slice::from_ref(&res));
+        assert_eq!(overview.evaluated_cells, 1);
+        assert_eq!(overview.supported_cells, 1);
+        assert!((overview.success_rate_pct - 100.0).abs() < 1e-6);
+        assert_eq!(overview.mean_accuracy_pct, Some(50.0));
+        assert_eq!(overview.deterministic_cells, 1);
+    }
+
+    #[test]
+    fn pillar_summary_formatting_works_under_miri() {
+        let verif = VerificationMetrics {
+            repeats: 3,
+            deterministic: true,
+            greedy_token_digest: Some("0123456789abcdef".to_string()),
+            capability_score_pct: Some(50.0),
+            mmlu_pro_pct: Some(20.0),
+            gsm8k_pct: Some(40.0),
+            humaneval_pct: Some(60.0),
+            ifeval_pct: Some(50.0),
+            truthfulqa_pct: Some(80.0),
+            eval_items_passed: Some(5),
+            eval_items_total: Some(10),
+        };
+        let (compact, tip) = format_pillar_summary(&verif).unwrap();
+        assert_eq!(compact, "R:20 M:40 C:60 I:50 T:80%");
+        assert!(tip.contains("MMLU-Pro: 20.0%"));
     }
 
     #[test]
@@ -132,6 +182,9 @@ mod tests {
                     prefill_delta_pct: Some(6.7),
                     ttft_delta_pct: Some(-5.0),
                     rss_delta_pct: Some(0.0),
+                    current_accuracy_pct: Some(50.0),
+                    baseline_accuracy_pct: Some(40.0),
+                    accuracy_delta_pp: Some(10.0),
                     transition: ComparisonTransition::Improved,
                 },
                 ModelRegressionDelta {
@@ -149,6 +202,9 @@ mod tests {
                     prefill_delta_pct: Some(0.0),
                     ttft_delta_pct: Some(0.0),
                     rss_delta_pct: Some(0.0),
+                    current_accuracy_pct: Some(40.0),
+                    baseline_accuracy_pct: Some(40.0),
+                    accuracy_delta_pp: Some(0.0),
                     transition: ComparisonTransition::Stable,
                 },
             ],

@@ -33,10 +33,14 @@ case "${CMD}" in
       -DLLAMA_BUILD_TESTS=OFF \
       -DCMAKE_SYSTEM_IGNORE_PATH="/usr/local;/usr/local/lib;/usr/local/include"
     cmake --build "${BUILD_DIR}" --target llama-bench llama-cli -j "$(nproc)"
+    cmake --build "${BUILD_DIR}" --target llama-server -j "$(nproc)" || true
     ;;
   install)
     install -m 755 "${BUILD_DIR}/bin/llama-bench" "${STAGE_DIR}/bin/llama-bench"
     install -m 755 "${BUILD_DIR}/bin/llama-cli" "${STAGE_DIR}/bin/llama-cli"
+    if [[ -x "${BUILD_DIR}/bin/llama-server" ]]; then
+      install -m 755 "${BUILD_DIR}/bin/llama-server" "${STAGE_DIR}/bin/llama-server"
+    fi
     ;;
   configure)
     mu_detect_cc_cxx

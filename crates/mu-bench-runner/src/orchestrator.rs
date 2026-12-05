@@ -13,7 +13,8 @@ use mu_bench_schema::{
     ModelEntry, ResultStatus, RuntimeBuildRecord, RuntimeEntry, RuntimeModelResult,
     RuntimeProfileSpec, RuntimeRegistry, SanitizerConfig, SourceProvenance, StageSplitMetrics,
     TechnicalConfig, VerificationMetrics, WorkflowTiming, assert_zero_machine_leakage,
-    export_results_csv, render_reproduce_commands, sanitize_json_value, sanitize_text,
+    export_results_csv, parse_eval_suite_jsonl, render_reproduce_commands, sanitize_json_value,
+    sanitize_text,
 };
 use serde::Deserialize;
 
@@ -21,6 +22,7 @@ use crate::s3::{self, S3Config};
 
 /// Options controlling `mu-bench-runner run`.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct RunOptions {
     /// Directory containing `runtimes.toml` and `models.toml`.
     pub config_dir: PathBuf,
@@ -38,6 +40,10 @@ pub struct RunOptions {
     pub repeats: u32,
     /// Resume from existing checkpoint inside `batches/<batch_id>/`.
     pub resume: bool,
+    /// Re-run supported cells that are missing 5-pillar answer accuracy metrics.
+    pub refresh_missing_accuracy: bool,
+    /// Skip fetch/build/install when staged runtime binaries already exist.
+    pub skip_build: bool,
     /// Publish finished artifacts to Garage / S3.
     pub publish_s3: bool,
 }
@@ -71,6 +77,12 @@ pub fn validate_config(config_dir: &Path) -> Result<(RuntimeRegistry, ModelCatal
         .with_context(|| format!("failed reading {}", models_path.display()))?;
     let catalog = ModelCatalog::from_toml_str(&models_raw)
         .with_context(|| format!("invalid model catalog {}", models_path.display()))?;
+
+    let eval_path = config_dir.join("eval_suite.jsonl");
+    let eval_raw = fs::read_to_string(&eval_path)
+        .with_context(|| format!("failed reading {}", eval_path.display()))?;
+    parse_eval_suite_jsonl(&eval_raw)
+        .with_context(|| format!("invalid eval suite {}", eval_path.display()))?;
 
     for rt in registry.enabled_runtimes() {
         let wf_dir = repo_root.join(&rt.workflow_dir);
@@ -166,24 +178,65 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
         .collect();
 
     let self_bin = std::env::current_exe().ok();
+    let eval_dataset_raw = opts.config_dir.join("eval_suite.jsonl");
+    let eval_dataset = fs::canonicalize(&eval_dataset_raw).unwrap_or(eval_dataset_raw);
     let mut build_records = Vec::new();
     let mut results = Vec::new();
 
     let checkpoint_path = batch_dir.join("checkpoint.json");
+    let existing_results_path = batch_dir.join("results.json");
+    let existing_manifest_path = batch_dir.join("manifest.json");
     let mut existing_results: BTreeMap<(String, String, String), RuntimeModelResult> =
         BTreeMap::new();
-    if opts.resume && checkpoint_path.is_file() {
-        if let Ok(raw) = fs::read_to_string(&checkpoint_path) {
-            if let Ok(prev) = serde_json::from_str::<BatchReport>(&raw) {
-                for r in prev.results {
-                    existing_results.insert(
-                        (
-                            r.model_id.clone(),
-                            r.runtime_id.clone(),
-                            r.profile_id.clone(),
-                        ),
-                        r,
-                    );
+    let mut existing_runtimes: BTreeMap<(String, String), RuntimeBuildRecord> = BTreeMap::new();
+    if opts.resume {
+        for seed_path in [&existing_results_path, &checkpoint_path] {
+            if seed_path.is_file() {
+                if let Ok(raw) = fs::read_to_string(seed_path) {
+                    if let Ok(prev) = serde_json::from_str::<BatchReport>(&raw) {
+                        for rt_rec in prev.runtimes {
+                            existing_runtimes.insert(
+                                (rt_rec.runtime_id.clone(), rt_rec.profile_id.clone()),
+                                rt_rec,
+                            );
+                        }
+                        for r in prev.results {
+                            existing_results.insert(
+                                (
+                                    r.model_id.clone(),
+                                    r.runtime_id.clone(),
+                                    r.profile_id.clone(),
+                                ),
+                                r,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if opts.refresh_missing_accuracy {
+            existing_results.retain(|_, r| {
+                !r.status.is_supported()
+                    || r.verification
+                        .as_ref()
+                        .and_then(VerificationMetrics::answer_accuracy_pct)
+                        .is_some()
+            });
+        }
+    }
+    if existing_manifest_path.is_file() {
+        if let Ok(raw) = fs::read_to_string(&existing_manifest_path) {
+            if let Ok(manifest_val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(rts) = manifest_val.get("runtimes") {
+                    if let Ok(parsed_rts) =
+                        serde_json::from_value::<Vec<RuntimeBuildRecord>>(rts.clone())
+                    {
+                        for rt_rec in parsed_rts {
+                            existing_runtimes
+                                .entry((rt_rec.runtime_id.clone(), rt_rec.profile_id.clone()))
+                                .or_insert(rt_rec);
+                        }
+                    }
                 }
             }
         }
@@ -198,29 +251,48 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
         fs::create_dir_all(&out_dir)?;
 
         let wf_sh = repo_root.join(&rt.workflow_dir).join("workflow.sh");
+        let staged_ready = opts.skip_build && has_staged_binary(&stage_dir);
 
-        let (fetch_ms, fetch_res) = timed_step(|| {
-            run_workflow_step(
-                &wf_sh,
-                "fetch",
-                rt,
-                None,
-                None,
-                &src_dir,
-                &build_dir,
-                &stage_dir,
-                &opts.work_dir,
-                &out_dir,
-                opts.repeats,
-                self_bin.as_deref(),
-            )
-        });
+        let (fetch_ms, fetch_res) = if staged_ready {
+            let prev_fetch = rt
+                .profiles
+                .first()
+                .and_then(|p| existing_runtimes.get(&(rt.id.clone(), p.id.clone())))
+                .map_or(0, |r| r.timing.fetch_duration_ms);
+            (prev_fetch, Ok(()))
+        } else {
+            timed_step(|| {
+                run_workflow_step(
+                    &wf_sh,
+                    "fetch",
+                    rt,
+                    None,
+                    None,
+                    &src_dir,
+                    &build_dir,
+                    &stage_dir,
+                    &opts.work_dir,
+                    &out_dir,
+                    opts.repeats,
+                    self_bin.as_deref(),
+                    Some(&eval_dataset),
+                )
+            })
+        };
 
         let mut provenance =
             read_json_or_default::<SourceProvenance>(&out_dir.join("provenance.json"));
         if provenance.repo_url.is_empty() {
-            provenance.repo_url.clone_from(&rt.repo_url);
-            provenance.branch.clone_from(&rt.branch);
+            if let Some(prev_rt) = rt
+                .profiles
+                .first()
+                .and_then(|p| existing_runtimes.get(&(rt.id.clone(), p.id.clone())))
+            {
+                provenance = prev_rt.provenance.clone();
+            } else {
+                provenance.repo_url.clone_from(&rt.repo_url);
+                provenance.branch.clone_from(&rt.branch);
+            }
         }
         let lock_src = out_dir.join("Cargo.lock");
         if lock_src.is_file() {
@@ -229,7 +301,14 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
             provenance.lockfile_rel_path = Some(format!("locks/{lock_name}"));
         }
 
-        let (build_ms, build_res) = if fetch_res.is_ok() {
+        let (build_ms, build_res) = if staged_ready {
+            let prev_build = rt
+                .profiles
+                .first()
+                .and_then(|p| existing_runtimes.get(&(rt.id.clone(), p.id.clone())))
+                .map_or(0, |r| r.timing.build_duration_ms);
+            (prev_build, Ok(()))
+        } else if fetch_res.is_ok() {
             timed_step(|| {
                 run_workflow_step(
                     &wf_sh,
@@ -244,13 +323,21 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
                     &out_dir,
                     opts.repeats,
                     self_bin.as_deref(),
+                    Some(&eval_dataset),
                 )
             })
         } else {
             (0, Ok(()))
         };
 
-        let (install_ms, install_res) = if fetch_res.is_ok() && build_res.is_ok() {
+        let (install_ms, install_res) = if staged_ready {
+            let prev_install = rt
+                .profiles
+                .first()
+                .and_then(|p| existing_runtimes.get(&(rt.id.clone(), p.id.clone())))
+                .map_or(0, |r| r.timing.install_duration_ms);
+            (prev_install, Ok(()))
+        } else if fetch_res.is_ok() && build_res.is_ok() {
             timed_step(|| {
                 run_workflow_step(
                     &wf_sh,
@@ -265,6 +352,7 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
                     &out_dir,
                     opts.repeats,
                     self_bin.as_deref(),
+                    Some(&eval_dataset),
                 )
             })
         } else {
@@ -296,13 +384,19 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
                         &prof_out,
                         opts.repeats,
                         self_bin.as_deref(),
+                        Some(&eval_dataset),
                     )
                 })
             } else {
                 (0, Ok(()))
             };
-            let tech_cfg =
+            let mut tech_cfg =
                 read_json_or_default::<TechnicalConfig>(&prof_out.join("technical_config.json"));
+            if tech_cfg.soc.is_empty() {
+                if let Some(prev_rt) = existing_runtimes.get(&(rt.id.clone(), profile.id.clone())) {
+                    tech_cfg = prev_rt.technical_config.clone();
+                }
+            }
 
             let mut runtime_only_sum_ms: u64 = 0;
             for model in &selected_models {
@@ -403,6 +497,7 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
                         &model_out,
                         opts.repeats,
                         self_bin.as_deref(),
+                        Some(&eval_dataset),
                     )?;
                     run_workflow_step(
                         &wf_sh,
@@ -417,6 +512,7 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
                         &model_out,
                         opts.repeats,
                         self_bin.as_deref(),
+                        Some(&eval_dataset),
                     )
                 });
                 runtime_only_sum_ms = runtime_only_sum_ms.saturating_add(exec_ms);
@@ -649,6 +745,8 @@ fn update_batch_index(
         total_models: report.models.len(),
         runtimes_count: report.runtimes.len(),
         supported_pairs,
+        evaluated_pairs: report.results.len(),
+        mean_accuracy_pct: mean_batch_accuracy(&report.results),
         manifest_path: format!("batches/{}/manifest.json", report.batch_id),
         results_path: format!("batches/{}/results.json", report.batch_id),
         csv_path: format!("batches/{}/results.csv", report.batch_id),
@@ -656,6 +754,17 @@ fn update_batch_index(
 
     index.batches.retain(|b| b.batch_id != report.batch_id);
     index.batches.push(summary);
+    for entry in &mut index.batches {
+        if entry.batch_id == report.batch_id {
+            continue;
+        }
+        if entry.evaluated_pairs == 0 || entry.mean_accuracy_pct.is_none() {
+            if let Some(other) = load_batch_report_for_backfill(batches_root, entry, s3_cfg) {
+                entry.evaluated_pairs = other.results.len();
+                entry.mean_accuracy_pct = mean_batch_accuracy(&other.results);
+            }
+        }
+    }
     index.batches.sort_by(|a, b| b.batch_id.cmp(&a.batch_id));
     if let Some(newest) = index.batches.first() {
         index.latest_batch_id.clone_from(&newest.batch_id);
@@ -767,6 +876,7 @@ fn run_workflow_step(
     out_dir: &Path,
     repeats: u32,
     ai_pin_bin: Option<&Path>,
+    eval_dataset: Option<&Path>,
 ) -> Result<()> {
     let mut cmd = Command::new("bash");
     cmd.arg(wf_sh)
@@ -787,6 +897,11 @@ fn run_workflow_step(
 
     if let Some(pin) = ai_pin_bin {
         cmd.env("MU_BENCH_AI_PIN", pin);
+    }
+    if let Some(ds) = eval_dataset {
+        if ds.is_file() {
+            cmd.env("MU_BENCH_EVAL_DATASET", ds);
+        }
     }
     if let Some(p) = profile {
         cmd.env("MU_BENCH_PROFILE_ID", &p.id)
@@ -840,4 +955,52 @@ fn read_json_or_default<T: Default + for<'de> Deserialize<'de>>(path: &Path) -> 
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
+}
+
+fn has_staged_binary(stage_dir: &Path) -> bool {
+    let bin_dir = stage_dir.join("bin");
+    fs::read_dir(bin_dir)
+        .is_ok_and(|mut entries| entries.any(|e| e.is_ok_and(|f| f.path().is_file())))
+}
+
+fn mean_batch_accuracy(results: &[RuntimeModelResult]) -> Option<f64> {
+    let scores: Vec<f64> = results
+        .iter()
+        .filter(|r| r.status.is_supported())
+        .filter_map(|r| {
+            r.verification
+                .as_ref()
+                .and_then(VerificationMetrics::answer_accuracy_pct)
+        })
+        .collect();
+    if scores.is_empty() {
+        None
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        let denom = scores.len() as f64;
+        Some(scores.iter().sum::<f64>() / denom)
+    }
+}
+
+fn load_batch_report_for_backfill(
+    batches_root: &Path,
+    summary: &BatchSummary,
+    s3_cfg: Option<&S3Config>,
+) -> Option<BatchReport> {
+    let local_path = batches_root.join(&summary.batch_id).join("results.json");
+    if local_path.is_file() {
+        if let Ok(raw) = fs::read_to_string(local_path) {
+            if let Ok(rep) = serde_json::from_str::<BatchReport>(&raw) {
+                return Some(rep);
+            }
+        }
+    }
+    if let Some(cfg) = s3_cfg {
+        if let Ok(Some(bytes)) = s3::get_object_optional(cfg, &summary.results_path) {
+            if let Ok(rep) = serde_json::from_slice::<BatchReport>(&bytes) {
+                return Some(rep);
+            }
+        }
+    }
+    None
 }

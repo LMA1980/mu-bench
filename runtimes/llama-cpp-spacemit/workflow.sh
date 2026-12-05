@@ -62,10 +62,14 @@ PY
       -DLLAMA_BUILD_TESTS=OFF \
       -DSPERT_DIR="${SPERT_DIR}"
     cmake --build "${BUILD_DIR}" --target llama-bench llama-cli -j "$(nproc)"
+    cmake --build "${BUILD_DIR}" --target llama-server -j "$(nproc)" || true
     ;;
   install)
     install -m 755 "${BUILD_DIR}/bin/llama-bench" "${STAGE_DIR}/bin/llama-bench"
     install -m 755 "${BUILD_DIR}/bin/llama-cli" "${STAGE_DIR}/bin/llama-cli"
+    if [[ -x "${BUILD_DIR}/bin/llama-server" ]]; then
+      install -m 755 "${BUILD_DIR}/bin/llama-server" "${STAGE_DIR}/bin/llama-server"
+    fi
     SPERT_LIB_DIR="$(find "${SPERT_STAGE}" -maxdepth 3 -type d -name lib | head -n1)"
     if [[ -n "${SPERT_LIB_DIR}" ]]; then
       cp -a "${SPERT_LIB_DIR}"/*.so* "${STAGE_DIR}/lib/" 2>/dev/null || true
@@ -118,6 +122,9 @@ if stdout_p.is_file() and stdout_p.read_text(encoding="utf-8", errors="replace")
         payload = None
 out_p.write_text(json.dumps({"exit_code": rc, "peak_rss_mib": rss_kb / 1024.0, "payload": payload, "stderr": err}, indent=2), encoding="utf-8")
 PY
+    if [[ "${RC}" -eq 0 ]]; then
+      mu_eval_llama_cpp "${MODEL_FILE}" "${STAGE_DIR}" "${OUT_DIR}" "${MU_BENCH_THREADS:-8}" "${MU_BENCH_REPEATS:-3}" || true
+    fi
     ;;
   measure)
     exec "${SCRIPT_DIR}/../llama-cpp-upstream/workflow.sh" measure

@@ -221,6 +221,40 @@ a:hover {
   background: rgba(88, 166, 255, 0.16);
 }
 
+.overview-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.overview-card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.overview-lbl {
+  font-size: 11px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.overview-val {
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.overview-sub {
+  font-size: 11px;
+  color: var(--muted);
+}
+
 .kpi-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
@@ -344,6 +378,10 @@ a:hover {
 
 .bar-fill.decode {
   background: var(--green);
+}
+
+.bar-fill.accuracy {
+  background: var(--accent);
 }
 
 .status-pill {

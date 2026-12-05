@@ -61,6 +61,7 @@ PY
     REPEATS="$(( ${MU_BENCH_REPEATS:-3} < 3 ? 3 : ${MU_BENCH_REPEATS:-3} ))"
 
     set +e
+    rm -f "${OUT_DIR}/jero_eval.json" "${OUT_DIR}/jero_eval_stderr.log"
     mu_run_with_rss "${OUT_DIR}/time_v.log" \
       "${STAGE_DIR}/bin/jero-diag" \
       --model "${MODEL_FILE}" \
@@ -71,6 +72,18 @@ PY
       --raw-prompt --ignore-eos --json \
       "${FLAGS[@]}" > "${OUT_DIR}/jero_diag_stdout.json" 2> "${OUT_DIR}/jero_diag_stderr.log"
     RC=$?
+    if [[ "${RC}" -eq 0 && -n "${MU_BENCH_EVAL_DATASET:-}" && -f "${MU_BENCH_EVAL_DATASET}" ]]; then
+      mu_run_with_rss "${OUT_DIR}/eval_time_v.log" \
+        "${STAGE_DIR}/bin/jero-diag" \
+        --model "${MODEL_FILE}" \
+        --eval-suite all \
+        --eval-dataset "${MU_BENCH_EVAL_DATASET}" \
+        --n-ctx 512 \
+        --max-tokens 48 \
+        --export-eval "${OUT_DIR}/jero_eval.json" \
+        --json \
+        "${FLAGS[@]}" > /dev/null 2> "${OUT_DIR}/jero_eval_stderr.log" || true
+    fi
     set -e
     python3 - "${RC}" "${OUT_DIR}/jero_diag_stdout.json" "${OUT_DIR}/jero_diag_stderr.log" "${OUT_DIR}/time_v.log" "${OUT_DIR}/raw_exec.json" <<'PY'
 import json, pathlib, re, sys
@@ -95,7 +108,7 @@ out_p.write_text(json.dumps({"exit_code": rc, "peak_rss_mib": rss_kb / 1024.0, "
 PY
     ;;
   measure)
-    python3 - "${OUT_DIR}/raw_exec.json" "${OUT_DIR}/stage_metrics.json" "${MU_BENCH_SIZE_GIB:-0}" "${MU_BENCH_ACTIVE_PARAMS_B:-0}" "${MU_BENCH_PROMPT_TOKENS:-128}" "${MU_BENCH_GEN_TOKENS:-64}" "${MU_BENCH_REPEATS:-3}" <<'PY'
+    python3 - "${OUT_DIR}/raw_exec.json" "${OUT_DIR}/stage_metrics.json" "${MU_BENCH_SIZE_GIB:-0}" "${MU_BENCH_ACTIVE_PARAMS_B:-0}" "${MU_BENCH_PROMPT_TOKENS:-128}" "${MU_BENCH_GEN_TOKENS:-64}" "${MU_BENCH_REPEATS:-3}" "${OUT_DIR}/jero_eval.json" <<'PY'
 import json, pathlib, sys
 raw = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 out_p = pathlib.Path(sys.argv[2])
@@ -104,6 +117,7 @@ active_b = float(sys.argv[4])
 p_tok = int(sys.argv[5])
 g_tok = int(sys.argv[6])
 repeats = int(sys.argv[7])
+eval_p = pathlib.Path(sys.argv[8])
 
 if raw.get("status") == "skipped":
     out_p.write_text(json.dumps({"status": "skipped", "diagnostic": raw.get("diagnostic")}), encoding="utf-8")
@@ -159,6 +173,31 @@ def stat(m, s=0.0, metric_obj=None):
         return {"mean": m, "stddev": s, "min": mn, "max": mx, "p50": med, "p95": mx, "samples": n_samples}
     return {"mean": m, "stddev": s, "min": max(0.0, m - s), "max": m + s, "p50": m, "p95": m + s, "samples": n_samples}
 
+pillar_pcts = {}
+eval_passed = None
+eval_total = None
+cap_score = None
+if eval_p.is_file():
+    try:
+        ev = json.loads(eval_p.read_text(encoding="utf-8"))
+        cats = ev.get("categories") or []
+        passed_sum = 0
+        total_sum = 0
+        for c in cats:
+            suite = str(c.get("suite", "")).strip()
+            tot = int(c.get("items_evaluated") or 0)
+            pas = int(c.get("items_passed") or 0)
+            if suite and tot > 0:
+                pillar_pcts[suite] = (pas / tot) * 100.0
+                passed_sum += pas
+                total_sum += tot
+        if pillar_pcts:
+            cap_score = sum(pillar_pcts.values()) / len(pillar_pcts)
+            eval_passed = passed_sum
+            eval_total = total_sum
+    except Exception:
+        pass
+
 doc = {
     "status": "supported",
     "diagnostic": None,
@@ -172,7 +211,14 @@ doc = {
         "repeats": n_samples,
         "deterministic": det,
         "greedy_token_digest": digest,
-        "capability_score_pct": None,
+        "capability_score_pct": cap_score,
+        "mmlu_pro_pct": pillar_pcts.get("mmlu_pro"),
+        "gsm8k_pct": pillar_pcts.get("gsm8k"),
+        "humaneval_pct": pillar_pcts.get("humaneval"),
+        "ifeval_pct": pillar_pcts.get("ifeval"),
+        "truthfulqa_pct": pillar_pcts.get("truthfulqa"),
+        "eval_items_passed": eval_passed,
+        "eval_items_total": eval_total,
     },
 }
 out_p.write_text(json.dumps(doc, indent=2), encoding="utf-8")

@@ -210,3 +210,163 @@ mu_run_pinned_with_rss() {
     mu_run_with_rss "${rss_out}" "$@"
   fi
 }
+
+mu_eval_llama_cpp() {
+  local model_file="$1"
+  local stage_dir="$2"
+  local out_dir="$3"
+  local threads="${4:-8}"
+  local repeats="${5:-3}"
+  local dataset="${MU_BENCH_EVAL_DATASET:-}"
+  local pin_bin="${MU_BENCH_AI_PIN:-}"
+
+  rm -f "${out_dir}/eval_responses.json" "${out_dir}/verification.json" "${out_dir}/eval_meta.json"
+  if [[ -z "${dataset}" || ! -f "${dataset}" || -z "${pin_bin}" || ! -x "${pin_bin}" ]]; then
+    return 0
+  fi
+
+  local srv_bin="${stage_dir}/bin/llama-server"
+  local cli_bin="${stage_dir}/bin/llama-cli"
+  local mask="${MU_BENCH_MASK:-0x00FF}"
+  local ime="${MU_BENCH_IME:-false}"
+
+  python3 - "${model_file}" "${srv_bin}" "${cli_bin}" "${dataset}" "${out_dir}" "${threads}" "${pin_bin}" "${mask}" "${ime}" <<'PY'
+import hashlib, json, os, pathlib, signal, socket, subprocess, sys, time, urllib.error, urllib.request
+
+model_file, srv_bin, cli_bin, dataset_p, out_dir, threads, pin_bin, mask, ime = sys.argv[1:10]
+out_p = pathlib.Path(out_dir)
+items = [json.loads(ln) for ln in pathlib.Path(dataset_p).read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+if not items:
+    sys.exit(0)
+
+def pin_prefix():
+    if pin_bin and os.path.isfile(pin_bin) and os.access(pin_bin, os.X_OK):
+        cmd = [pin_bin, "ai-pin", "--mask", mask]
+        if ime.lower() == "true":
+            cmd.append("--ai-thread")
+        cmd.append("--")
+        return cmd
+    return []
+
+responses = []
+det = False
+digest = ""
+
+if os.path.isfile(srv_bin) and os.access(srv_bin, os.X_OK):
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    cmd = pin_prefix() + [srv_bin, "-m", model_file, "--host", "127.0.0.1", "--port", str(port), "-t", str(threads), "-c", "512"]
+    log_fh = (out_p / "llama_server_eval.log").open("w", encoding="utf-8")
+    proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True)
+    base = f"http://127.0.0.1:{port}"
+    try:
+        ready = False
+        for _ in range(240):
+            if proc.poll() is not None:
+                break
+            try:
+                with urllib.request.urlopen(f"{base}/health", timeout=2) as r:
+                    if r.status == 200:
+                        ready = True
+                        break
+            except Exception:
+                time.sleep(0.5)
+        if ready:
+            def query_server(prompt_text):
+                chat_payload = json.dumps({
+                    "model": "local",
+                    "messages": [{"role": "user", "content": prompt_text}],
+                    "temperature": 0.0,
+                    "seed": 42,
+                    "max_tokens": 48,
+                }).encode("utf-8")
+                try:
+                    req = urllib.request.Request(f"{base}/v1/chat/completions", data=chat_payload, headers={"Content-Type": "application/json"}, method="POST")
+                    with urllib.request.urlopen(req, timeout=180) as r:
+                        body = json.loads(r.read().decode("utf-8"))
+                    return str(body["choices"][0]["message"].get("content") or "")
+                except Exception:
+                    comp_payload = json.dumps({
+                        "prompt": prompt_text,
+                        "temperature": 0.0,
+                        "seed": 42,
+                        "n_predict": 48,
+                    }).encode("utf-8")
+                    req = urllib.request.Request(f"{base}/completion", data=comp_payload, headers={"Content-Type": "application/json"}, method="POST")
+                    with urllib.request.urlopen(req, timeout=180) as r:
+                        body = json.loads(r.read().decode("utf-8"))
+                    return str(body.get("content") or "")
+
+            for it in items:
+                try:
+                    out = query_server(it["prompt"])
+                except Exception:
+                    out = ""
+                responses.append({"id": it["id"], "output": out})
+
+            if responses:
+                first_out = responses[0]["output"]
+                try:
+                    rep_out = query_server(items[0]["prompt"])
+                except Exception:
+                    rep_out = ""
+                det = bool(first_out == rep_out and first_out != "")
+                digest = hashlib.sha256(first_out.encode("utf-8")).hexdigest()[:16]
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+        log_fh.close()
+
+if not responses and os.path.isfile(cli_bin) and os.access(cli_bin, os.X_OK):
+    def run_cli(prompt_text):
+        cmd = pin_prefix() + [
+            cli_bin, "-m", model_file, "-t", str(threads), "-c", "512", "-n", "48",
+            "--temp", "0", "--seed", "42", "-no-cnv", "--simple-io", "--log-disable", "-p", prompt_text,
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
+        txt = res.stdout.strip()
+        if txt.startswith(prompt_text):
+            txt = txt[len(prompt_text):].strip()
+        return txt
+
+    for it in items:
+        try:
+            out = run_cli(it["prompt"])
+        except Exception:
+            out = ""
+        responses.append({"id": it["id"], "output": out})
+    if responses:
+        first_out = responses[0]["output"]
+        try:
+            rep_out = run_cli(items[0]["prompt"])
+        except Exception:
+            rep_out = ""
+        det = bool(first_out == rep_out and first_out != "")
+        digest = hashlib.sha256(first_out.encode("utf-8")).hexdigest()[:16]
+
+if responses:
+    (out_p / "eval_responses.json").write_text(json.dumps(responses, indent=2), encoding="utf-8")
+    (out_p / "eval_meta.json").write_text(json.dumps({"deterministic": det, "digest": digest}), encoding="utf-8")
+PY
+
+  if [[ -s "${out_dir}/eval_responses.json" && -s "${out_dir}/eval_meta.json" ]]; then
+    local det digest
+    det="$(python3 -c "import json; print('true' if json.load(open('${out_dir}/eval_meta.json')).get('deterministic') else 'false')")"
+    digest="$(python3 -c "import json; print(json.load(open('${out_dir}/eval_meta.json')).get('digest',''))")"
+    "${pin_bin}" score-eval \
+      --dataset "${dataset}" \
+      --responses "${out_dir}/eval_responses.json" \
+      --repeats "${repeats}" \
+      --deterministic "${det}" \
+      --digest "${digest}" \
+      --out "${out_dir}/verification.json" || true
+  fi
+}
