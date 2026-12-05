@@ -9,15 +9,16 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use mu_bench_schema::{
-    BatchIndex, BatchReport, BatchSummary, FilterState, HardwareTargetSummary, ModelCatalog,
-    ModelEntry, ResultStatus, RuntimeBuildRecord, RuntimeEntry, RuntimeModelResult,
-    RuntimeProfileSpec, RuntimeRegistry, SanitizerConfig, SourceProvenance, StageSplitMetrics,
-    TechnicalConfig, VerificationMetrics, WorkflowTiming, assert_zero_machine_leakage,
-    export_results_csv, parse_eval_suite_jsonl, render_reproduce_commands, sanitize_json_value,
-    sanitize_text,
+    BatchIndex, BatchLifecycleState, BatchProgressReport, BatchReport, BatchSummary,
+    CellProgressStatus, FilterState, HardwareTargetSummary, ModelCatalog, ModelEntry, ProgressInit,
+    ResultStatus, RuntimeBuildRecord, RuntimeEntry, RuntimeModelResult, RuntimeProfileSpec,
+    RuntimeRegistry, SanitizerConfig, SourceProvenance, StageSplitMetrics, TechnicalConfig,
+    VerificationMetrics, WorkflowTiming, assert_zero_machine_leakage, export_results_csv,
+    parse_eval_suite_jsonl, render_reproduce_commands, sanitize_json_value, sanitize_text,
 };
 use serde::Deserialize;
 
+use crate::progress::{self, ProgressPublisher};
 use crate::s3::{self, S3Config};
 
 /// Options controlling `mu-bench-runner run`.
@@ -151,10 +152,17 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
     let sanitizer = build_sanitizer_config(&opts.work_dir);
 
     let batch_dir = opts.work_dir.join("batches").join(&opts.batch_id);
+    let batches_root = opts.work_dir.join("batches");
     let locks_dir = batch_dir.join("locks");
     let repro_dir = batch_dir.join("reproduce");
     fs::create_dir_all(&locks_dir)?;
     fs::create_dir_all(&repro_dir)?;
+
+    let s3_cfg = if opts.publish_s3 {
+        Some(S3Config::from_env()?)
+    } else {
+        None
+    };
 
     let selected_models: Vec<ModelEntry> = catalog
         .models
@@ -191,6 +199,19 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
         None
     };
 
+    let now_utc = Utc::now().to_rfc3339();
+    let mut initial_progress = BatchProgressReport::from_catalog_and_report(ProgressInit {
+        batch_id: &opts.batch_id,
+        state: BatchLifecycleState::Running,
+        now_utc: &now_utc,
+        selected_runtimes: &selected_runtimes,
+        selected_models: &selected_models,
+        prev_report: prev_report.as_ref(),
+        catalog: &catalog,
+        registry: &registry,
+        preserve_selected_existing: opts.resume,
+    });
+
     let checkpoint_path = batch_dir.join("checkpoint.json");
     let existing_manifest_path = batch_dir.join("manifest.json");
     let mut existing_results: BTreeMap<(String, String, String), RuntimeModelResult> =
@@ -222,9 +243,41 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
                             .and_then(VerificationMetrics::answer_accuracy_pct)
                             .is_some()
                 });
+                for rt in &selected_runtimes {
+                    for prof in &rt.profiles {
+                        for m in &selected_models {
+                            let ck = (m.id.clone(), rt.id.clone(), prof.id.clone());
+                            if !existing_results.contains_key(&ck) {
+                                initial_progress.set_cell_status(
+                                    &m.id,
+                                    &rt.id,
+                                    &prof.id,
+                                    CellProgressStatus::Pending,
+                                    None,
+                                    &now_utc,
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
     }
+    let _ = ensure_running_batch_in_index(
+        &batches_root,
+        &opts.batch_id,
+        initial_progress.rows.len(),
+        initial_progress.columns.len(),
+        &sanitizer,
+        s3_cfg.as_ref(),
+    );
+    let mut progress_pub = ProgressPublisher::new(
+        initial_progress,
+        batch_dir.clone(),
+        sanitizer.clone(),
+        s3_cfg.clone(),
+    );
+    let _ = progress_pub.flush();
     if existing_manifest_path.is_file() {
         if let Ok(raw) = fs::read_to_string(&existing_manifest_path) {
             if let Ok(manifest_val) = serde_json::from_str::<serde_json::Value>(&raw) {
@@ -262,6 +315,12 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
                 .map_or(0, |r| r.timing.fetch_duration_ms);
             (prev_fetch, Ok(()))
         } else {
+            progress_pub.mark_column_phase(
+                &rt.id,
+                None,
+                Some("fetch"),
+                CellProgressStatus::Processing,
+            );
             timed_step(|| {
                 run_workflow_step(
                     &wf_sh,
@@ -310,6 +369,12 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
                 .map_or(0, |r| r.timing.build_duration_ms);
             (prev_build, Ok(()))
         } else if fetch_res.is_ok() {
+            progress_pub.mark_column_phase(
+                &rt.id,
+                None,
+                Some("build"),
+                CellProgressStatus::Processing,
+            );
             timed_step(|| {
                 run_workflow_step(
                     &wf_sh,
@@ -339,6 +404,12 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
                 .map_or(0, |r| r.timing.install_duration_ms);
             (prev_install, Ok(()))
         } else if fetch_res.is_ok() && build_res.is_ok() {
+            progress_pub.mark_column_phase(
+                &rt.id,
+                None,
+                Some("install"),
+                CellProgressStatus::Processing,
+            );
             timed_step(|| {
                 run_workflow_step(
                     &wf_sh,
@@ -371,6 +442,12 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
             fs::create_dir_all(&prof_out)?;
 
             let (cfg_ms, cfg_res) = if build_err.is_none() {
+                progress_pub.mark_column_phase(
+                    &rt.id,
+                    Some(&profile.id),
+                    Some("configure"),
+                    CellProgressStatus::Processing,
+                );
                 timed_step(|| {
                     run_workflow_step(
                         &wf_sh,
@@ -405,6 +482,13 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
                 if let Some(prev) = existing_results.get(&ck_key) {
                     runtime_only_sum_ms = runtime_only_sum_ms
                         .saturating_add(prev.run_timing.runtime_only_duration_ms);
+                    progress_pub.mark_cell_finished(
+                        &model.id,
+                        &rt.id,
+                        &profile.id,
+                        prev.status,
+                        false,
+                    );
                     results.push(prev.clone());
                     continue;
                 }
@@ -434,6 +518,13 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
                         }
                         .with_summed_total(),
                     });
+                    progress_pub.mark_cell_finished(
+                        &model.id,
+                        &rt.id,
+                        &profile.id,
+                        ResultStatus::BuildFailed,
+                        false,
+                    );
                     continue;
                 }
 
@@ -459,6 +550,7 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
                         verification: None,
                         run_timing: WorkflowTiming::default(),
                     });
+                    progress_pub.mark_cell_finished(&model.id, &rt.id, &profile.id, st, false);
                     continue;
                 }
 
@@ -479,11 +571,19 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
                         verification: None,
                         run_timing: WorkflowTiming::default(),
                     });
+                    progress_pub.mark_cell_finished(
+                        &model.id,
+                        &rt.id,
+                        &profile.id,
+                        ResultStatus::RuntimeError,
+                        false,
+                    );
                     continue;
                 }
 
                 let model_out = prof_out.join(&model.id);
                 fs::create_dir_all(&model_out)?;
+                progress_pub.mark_cell_processing(&model.id, &rt.id, &profile.id);
                 let (exec_ms, exec_res) = timed_step(|| {
                     run_workflow_step(
                         &wf_sh,
@@ -572,7 +672,9 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
                         .with_summed_total(),
                     },
                 };
+                let cell_status = cell.status;
                 results.push(cell);
+                progress_pub.mark_cell_finished(&model.id, &rt.id, &profile.id, cell_status, true);
 
                 // Checkpoint progress after every model evaluation, preserving prior batch records.
                 let snap = BatchReport {
@@ -625,11 +727,17 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
         results: merge_results(prev_report.as_ref(), &results, &registry, &catalog),
     };
 
-    finalize_and_publish_batch(&report, &opts.work_dir, &sanitizer, opts.publish_s3)
+    finalize_and_publish_batch_with_progress(
+        &report,
+        &opts.work_dir,
+        &sanitizer,
+        s3_cfg.as_ref(),
+        Some(&mut progress_pub),
+    )
 }
 
 /// Sanitize, validate zero machine leakage, write `manifest.json`/`results.json`/`results.csv`/
-/// `reproduce/*.sh`, update `batches/index.json`, and optionally upload to S3.
+/// `progress.json`/`reproduce/*.sh`, update `batches/index.json`, and optionally upload to S3.
 ///
 /// # Errors
 /// Returns an error if sanitization fails or filesystem/S3 writes fail.
@@ -638,6 +746,21 @@ pub fn finalize_and_publish_batch(
     work_dir: &Path,
     sanitizer: &SanitizerConfig,
     publish_s3: bool,
+) -> Result<BatchReport> {
+    let s3_cfg = if publish_s3 {
+        Some(S3Config::from_env()?)
+    } else {
+        None
+    };
+    finalize_and_publish_batch_with_progress(raw_report, work_dir, sanitizer, s3_cfg.as_ref(), None)
+}
+
+fn finalize_and_publish_batch_with_progress(
+    raw_report: &BatchReport,
+    work_dir: &Path,
+    sanitizer: &SanitizerConfig,
+    s3_cfg: Option<&S3Config>,
+    progress_pub: Option<&mut ProgressPublisher>,
 ) -> Result<BatchReport> {
     let mut val = serde_json::to_value(raw_report)?;
     sanitize_json_value(&mut val, sanitizer);
@@ -693,14 +816,9 @@ pub fn finalize_and_publish_batch(
         )?;
     }
 
-    let s3_cfg = if publish_s3 {
-        Some(S3Config::from_env()?)
-    } else {
-        None
-    };
-    let index_json = update_batch_index(&batches_root, &report, sanitizer, s3_cfg.as_ref())?;
+    let index_json = update_batch_index(&batches_root, &report, sanitizer, s3_cfg)?;
 
-    if let Some(cfg) = &s3_cfg {
+    if let Some(cfg) = s3_cfg {
         upload_batch_to_s3(
             cfg,
             &report.batch_id,
@@ -713,7 +831,70 @@ pub fn finalize_and_publish_batch(
         )?;
     }
 
+    if let Some(pub_ref) = progress_pub {
+        pub_ref.finish_batch(&report)?;
+    } else {
+        progress::write_finished_progress_from_report(&report, &batch_dir, sanitizer, s3_cfg)?;
+    }
+
     Ok(report)
+}
+
+fn ensure_running_batch_in_index(
+    batches_root: &Path,
+    batch_id: &str,
+    total_models: usize,
+    runtimes_count: usize,
+    sanitizer: &SanitizerConfig,
+    s3_cfg: Option<&S3Config>,
+) -> Result<()> {
+    fs::create_dir_all(batches_root)?;
+    let index_path = batches_root.join("index.json");
+    let mut index: BatchIndex = if index_path.is_file() {
+        serde_json::from_str(&fs::read_to_string(&index_path)?)?
+    } else if let Some(cfg) = s3_cfg {
+        if let Some(bytes) = s3::get_object_optional(cfg, "batches/index.json")? {
+            serde_json::from_slice(&bytes).unwrap_or_else(|_| empty_index(batch_id))
+        } else {
+            empty_index(batch_id)
+        }
+    } else {
+        empty_index(batch_id)
+    };
+
+    if index.batches.iter().any(|b| b.batch_id == batch_id) {
+        return Ok(());
+    }
+
+    index.batches.push(BatchSummary {
+        batch_id: batch_id.to_string(),
+        generated_at_utc: Utc::now().to_rfc3339(),
+        total_models,
+        runtimes_count,
+        supported_pairs: 0,
+        evaluated_pairs: 0,
+        mean_accuracy_pct: None,
+        manifest_path: format!("batches/{batch_id}/manifest.json"),
+        results_path: format!("batches/{batch_id}/results.json"),
+        csv_path: format!("batches/{batch_id}/results.csv"),
+    });
+    index.batches.sort_by(|a, b| b.batch_id.cmp(&a.batch_id));
+    if let Some(newest) = index.batches.first() {
+        index.latest_batch_id.clone_from(&newest.batch_id);
+    }
+
+    let index_json = serde_json::to_string_pretty(&index)?;
+    assert_zero_machine_leakage(&index_json, sanitizer)?;
+    fs::write(&index_path, &index_json)?;
+    if let Some(cfg) = s3_cfg {
+        s3::put_object(
+            cfg,
+            "batches/index.json",
+            "application/json",
+            index_json.as_bytes(),
+        )?;
+    }
+    Ok(())
 }
 
 fn update_batch_index(
@@ -1006,7 +1187,7 @@ fn load_batch_report_for_backfill(
     None
 }
 
-fn load_existing_batch_report(batch_dir: &Path) -> Option<BatchReport> {
+pub(crate) fn load_existing_batch_report(batch_dir: &Path) -> Option<BatchReport> {
     let results_rep = fs::read_to_string(batch_dir.join("results.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<BatchReport>(&s).ok());
