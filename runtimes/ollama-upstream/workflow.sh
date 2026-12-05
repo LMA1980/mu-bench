@@ -19,7 +19,15 @@ case "${CMD}" in
     mu_emit_git_provenance "${SRC_DIR}" "${MU_BENCH_REPO_URL}" "${MU_BENCH_BRANCH}" "${OUT_DIR}/provenance.json"
     ;;
   build)
-    mu_detect_cc_cxx
+    if [[ -x "/usr/bin/gcc" && -x "/usr/bin/g++" ]]; then
+      export CC="/usr/bin/gcc"
+      export CXX="/usr/bin/g++"
+    else
+      mu_detect_cc_cxx
+    fi
+    if [[ -f "${BUILD_DIR}/CMakeCache.txt" ]] && ! grep -q "CMAKE_C_COMPILER:.*=${CC}$" "${BUILD_DIR}/CMakeCache.txt"; then
+      rm -rf "${BUILD_DIR}"
+    fi
     SHA_SHORT="$(git -C "${SRC_DIR}" rev-parse --short=8 HEAD)"
     cmake -G Ninja -S "${SRC_DIR}" -B "${BUILD_DIR}" \
       -DCMAKE_BUILD_TYPE=Release \
@@ -51,8 +59,15 @@ case "${CMD}" in
     fi
     ;;
   configure)
+    if [[ -x "/usr/bin/gcc" && -x "/usr/bin/g++" ]]; then
+      export CC="/usr/bin/gcc"
+      export CXX="/usr/bin/g++"
+    else
+      mu_detect_cc_cxx
+    fi
     GO_VER="$(go version 2>/dev/null || echo 'go')"
-    mu_emit_technical_config "${OUT_DIR}/technical_config.json" "${GO_VER}" \
+    CC_VER="$("${CC}" --version 2>/dev/null | head -n1 || echo "${CC}")"
+    mu_emit_technical_config "${OUT_DIR}/technical_config.json" "${GO_VER} + ${CC_VER}" \
       '["-DCMAKE_BUILD_TYPE=Release","ollama-local"]' \
       "${MU_BENCH_RUNTIME_FLAGS_JSON:-[]}"
     ;;
