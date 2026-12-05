@@ -41,7 +41,7 @@ cpu_affinity_mask = "0xFF3F"
 threads = 14
 vlen_bits = 1024
 ime_matrix = true
-runtime_flags = ["--cluster", "both", "--phase-policy", "a100-prefill-x100-decode", "--ime", "on", "--coord", "rayon"]
+runtime_flags = ["--phase-policy", "a100-prefill-x100-decode", "--ime", "on", "--coord", "rayon"]
 
 [[runtimes.companion_repos]]
 name = "jero-core"
