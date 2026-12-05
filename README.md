@@ -10,6 +10,7 @@ Automated monthly stage-split AI inference runtime benchmark suite and public re
 - **Prefill**: Time to First Token (TTFT) and prompt processing throughput (`tok/s`)
 - **Compute**: per-token forward-pass latency, effective memory bandwidth (`GB/s`), and compute throughput (`GOPS`)
 - **Decode**: autoregressive Time Per Output Token (TPOT) and generation throughput (`tok/s`)
+- **Answer Accuracy & Verification**: 5-pillar open-source accuracy (`MMLU-Pro`, `GSM8K`, `HumanEval`, `IFEval`, `TruthfulQA` via `config/eval_suite.jsonl`), execution success rate (`supported / evaluated`), and greedy `T=0` determinism verification
 - **Workflow Timing**: wall-clock `build_duration_ms + install_duration_ms` tracked separately from `runtime_only_duration_ms`
 
 Every published batch records full source provenance (repository URL, branch, commit SHA, companion lockfiles), sanitized technical configuration, and one-click reproduction scripts with zero machine-specific metadata.

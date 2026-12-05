@@ -79,15 +79,17 @@ case "${CMD}" in
     export OLLAMA_KEEP_ALIVE=30m
     export LD_LIBRARY_PATH="${STAGE_DIR}/lib:${STAGE_DIR}/lib/ollama:${LD_LIBRARY_PATH:-}"
 
+    rm -f "${OUT_DIR}/eval_responses.json" "${OUT_DIR}/verification.json" "${OUT_DIR}/eval_meta.json"
     mu_run_pinned "${STAGE_DIR}/bin/ollama" serve > "${OUT_DIR}/ollama_serve.log" 2>&1 &
     SRV_PID=$!
     trap 'kill "${SRV_PID}" 2>/dev/null || true; wait "${SRV_PID}" 2>/dev/null || true' EXIT
 
-    python3 - "${PORT}" "${TAG}" "${MODEL_FILE}" "${STAGE_DIR}/bin/ollama" "${OUT_DIR}" "${MU_BENCH_N_CTX:-2048}" "${MU_BENCH_THREADS:-8}" "${MU_BENCH_GEN_TOKENS:-64}" "${MU_BENCH_REPEATS:-3}" "${SRV_PID}" "${OUT_DIR}/raw_exec.json" <<'PY'
-import json, os, pathlib, re, subprocess, sys, time, urllib.error, urllib.request
-port, tag, model_file, ollama_bin, out_dir, n_ctx, threads, gen_tok, repeats, srv_pid, out_p = (
+    python3 - "${PORT}" "${TAG}" "${MODEL_FILE}" "${STAGE_DIR}/bin/ollama" "${OUT_DIR}" "${MU_BENCH_N_CTX:-2048}" "${MU_BENCH_THREADS:-8}" "${MU_BENCH_GEN_TOKENS:-64}" "${MU_BENCH_REPEATS:-3}" "${SRV_PID}" "${OUT_DIR}/raw_exec.json" "${MU_BENCH_EVAL_DATASET:-}" "${OUT_DIR}/eval_responses.json" "${OUT_DIR}/eval_meta.json" <<'PY'
+import hashlib, json, os, pathlib, re, subprocess, sys, time, urllib.error, urllib.request
+port, tag, model_file, ollama_bin, out_dir, n_ctx, threads, gen_tok, repeats, srv_pid, out_p, ds_raw, eval_resp_raw, eval_meta_raw = (
     int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], pathlib.Path(sys.argv[5]),
-    int(sys.argv[6]), int(sys.argv[7]), int(sys.argv[8]), int(sys.argv[9]), int(sys.argv[10]), pathlib.Path(sys.argv[11])
+    int(sys.argv[6]), int(sys.argv[7]), int(sys.argv[8]), int(sys.argv[9]), int(sys.argv[10]),
+    pathlib.Path(sys.argv[11]), sys.argv[12], pathlib.Path(sys.argv[13]), pathlib.Path(sys.argv[14])
 )
 base = f"http://127.0.0.1:{port}"
 ready = False
@@ -154,6 +156,8 @@ active_tag = tag
 trials = []
 err = ""
 rss_mib = 0.0
+det = False
+digest = None
 
 try:
     if not active_tag:
@@ -175,15 +179,15 @@ try:
             active_tag = temp_tag
 
     if active_tag and not err:
-        for idx in range(repeats):
+        for _ in range(repeats):
             req = urllib.request.Request(
                 f"{base}/api/generate",
                 data=json.dumps({
                     "model": active_tag,
-                    "prompt": f"[Trial {idx}] Explain RISC-V vector length-agnostic execution on heterogeneous clusters.",
+                    "prompt": "Explain RISC-V vector length-agnostic execution on heterogeneous clusters.",
                     "stream": False,
                     "think": False,
-                    "options": {"temperature": 0.0, "num_ctx": n_ctx, "num_predict": gen_tok, "num_thread": threads},
+                    "options": {"temperature": 0.0, "seed": 42, "num_ctx": n_ctx, "num_predict": gen_tok, "num_thread": threads},
                 }).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
                 method="POST",
@@ -198,6 +202,55 @@ try:
                 err = strip_ansi(str(e))[:320]
                 break
 
+        trial_texts = [str(t.get("response") or "") for t in trials]
+        det = len(trial_texts) >= 2 and all(x == trial_texts[0] for x in trial_texts) and bool(trial_texts[0])
+        digest = hashlib.sha256(trial_texts[0].encode("utf-8")).hexdigest()[:16] if trial_texts and trial_texts[0] else None
+
+        if len(trials) == repeats and ds_raw and pathlib.Path(ds_raw).is_file():
+            items = [json.loads(ln) for ln in pathlib.Path(ds_raw).read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+            responses = []
+            for it in items:
+                out_txt = ""
+                try:
+                    chat_req = urllib.request.Request(
+                        f"{base}/api/chat",
+                        data=json.dumps({
+                            "model": active_tag,
+                            "messages": [{"role": "user", "content": it["prompt"]}],
+                            "stream": False,
+                            "think": False,
+                            "options": {"temperature": 0.0, "seed": 42, "num_ctx": 512, "num_predict": 48, "num_thread": threads},
+                        }).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(chat_req, timeout=180) as r:
+                        body = json.loads(r.read().decode("utf-8"))
+                    out_txt = str((body.get("message") or {}).get("content") or "")
+                except Exception:
+                    try:
+                        gen_req = urllib.request.Request(
+                            f"{base}/api/generate",
+                            data=json.dumps({
+                                "model": active_tag,
+                                "prompt": it["prompt"],
+                                "stream": False,
+                                "think": False,
+                                "options": {"temperature": 0.0, "seed": 42, "num_ctx": 512, "num_predict": 48, "num_thread": threads},
+                            }).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(gen_req, timeout=180) as r:
+                            body = json.loads(r.read().decode("utf-8"))
+                        out_txt = str(body.get("response") or "")
+                    except Exception:
+                        out_txt = ""
+                responses.append({"id": it["id"], "output": out_txt})
+            if responses:
+                eval_resp_raw.write_text(json.dumps(responses, indent=2), encoding="utf-8")
+                eval_meta_raw.write_text(json.dumps({"deterministic": det, "digest": digest or ""}), encoding="utf-8")
+
     rss_mib = sample_tree_rss_mib(srv_pid)
 finally:
     if temp_tag:
@@ -211,11 +264,22 @@ finally:
         except Exception:
             pass
 
-out_p.write_text(json.dumps({"exit_code": 0 if len(trials) == repeats else 1, "trials": trials, "peak_rss_mib": rss_mib, "stderr": err}, indent=2), encoding="utf-8")
+out_p.write_text(json.dumps({"exit_code": 0 if len(trials) == repeats else 1, "trials": trials, "peak_rss_mib": rss_mib, "deterministic": det, "greedy_token_digest": digest, "stderr": err}, indent=2), encoding="utf-8")
 PY
+    if [[ -s "${OUT_DIR}/eval_responses.json" && -n "${MU_BENCH_EVAL_DATASET:-}" && -f "${MU_BENCH_EVAL_DATASET}" && -n "${MU_BENCH_AI_PIN:-}" && -x "${MU_BENCH_AI_PIN}" ]]; then
+      DET="$(python3 -c "import json; print('true' if json.load(open('${OUT_DIR}/eval_meta.json')).get('deterministic') else 'false')")"
+      DIGEST="$(python3 -c "import json; print(json.load(open('${OUT_DIR}/eval_meta.json')).get('digest',''))")"
+      "${MU_BENCH_AI_PIN}" score-eval \
+        --dataset "${MU_BENCH_EVAL_DATASET}" \
+        --responses "${OUT_DIR}/eval_responses.json" \
+        --repeats "${MU_BENCH_REPEATS:-3}" \
+        --deterministic "${DET}" \
+        --digest "${DIGEST}" \
+        --out "${OUT_DIR}/verification.json" || true
+    fi
     ;;
   measure)
-    python3 - "${OUT_DIR}/raw_exec.json" "${OUT_DIR}/stage_metrics.json" "${MU_BENCH_SIZE_GIB:-0}" "${MU_BENCH_ACTIVE_PARAMS_B:-0}" "${MU_BENCH_PROMPT_TOKENS:-128}" "${MU_BENCH_GEN_TOKENS:-64}" <<'PY'
+    python3 - "${OUT_DIR}/raw_exec.json" "${OUT_DIR}/stage_metrics.json" "${MU_BENCH_SIZE_GIB:-0}" "${MU_BENCH_ACTIVE_PARAMS_B:-0}" "${MU_BENCH_PROMPT_TOKENS:-128}" "${MU_BENCH_GEN_TOKENS:-64}" "${OUT_DIR}/verification.json" <<'PY'
 import json, math, pathlib, sys
 raw = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 out_p = pathlib.Path(sys.argv[2])
@@ -223,6 +287,7 @@ size_gib = float(sys.argv[3])
 active_b = float(sys.argv[4])
 p_tok = int(sys.argv[5])
 g_tok = int(sys.argv[6])
+verif_p = pathlib.Path(sys.argv[7])
 
 if raw.get("status") == "skipped":
     out_p.write_text(json.dumps({"status": "skipped", "diagnostic": raw.get("diagnostic")}), encoding="utf-8")
@@ -260,6 +325,20 @@ rss_mib = float(raw.get("peak_rss_mib", 0.0))
 bw = size_gib * 1.073741824 * d_st["mean"] if size_gib > 0 and d_st["mean"] > 0 else 0.0
 gops = 2.0 * active_b * p_st["mean"] if active_b > 0 and p_st["mean"] > 0 else 0.0
 
+verif = None
+if verif_p.is_file():
+    try:
+        verif = json.loads(verif_p.read_text(encoding="utf-8"))
+    except Exception:
+        verif = None
+if verif is None and "deterministic" in raw:
+    verif = {
+        "repeats": len(trials),
+        "deterministic": bool(raw.get("deterministic", False)),
+        "greedy_token_digest": raw.get("greedy_token_digest"),
+        "capability_score_pct": None,
+    }
+
 doc = {
     "status": "supported",
     "diagnostic": None,
@@ -269,7 +348,7 @@ doc = {
         "compute": {"forward_ms_per_token": (1000.0 / d_st["mean"]) if d_st["mean"] > 0 else 0.0, "effective_mem_bw_gbps": bw, "estimated_gops": gops, "encode_latency_ms": None, "items_per_s": None},
         "decode": {"generated_tokens": g_tok, "decode_ms": stats(d_ms), "tpot_ms": stats(tpot or [0.0]), "decode_tok_per_s": d_st},
     },
-    "verification": None,
+    "verification": verif,
 }
 out_p.write_text(json.dumps(doc, indent=2), encoding="utf-8")
 PY

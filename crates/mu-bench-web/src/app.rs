@@ -7,16 +7,17 @@ use gloo_net::http::Request;
 use leptos::prelude::*;
 use mu_bench_schema::{
     BatchIndex, BatchProgressReport, BatchReport, CellProgressStatus, FilterState,
-    HardwareTargetSummary, StatusFilter, compute_regression_report, export_results_csv,
-    render_reproduce_commands,
+    HardwareTargetSummary, RuntimeModelResult, StatusFilter, VerificationMetrics,
+    compute_regression_report, export_results_csv, render_reproduce_commands,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::Closure;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::view_model::{
-    PortalTab, ProgressRowFilter, bar_pct, compute_runtime_kpis, filter_comparison,
-    filter_progress_matrix, format_duration_ms, progress_badge, status_badge, transition_badge,
+    PortalTab, ProgressRowFilter, bar_pct, compute_batch_overview, compute_runtime_kpis,
+    filter_comparison, filter_progress_matrix, format_duration_ms, format_pillar_summary,
+    progress_badge, status_badge, transition_badge,
 };
 
 type IntervalEntry = (i32, Closure<dyn FnMut()>);
@@ -111,6 +112,414 @@ fn copy_to_clipboard(text: &str) {
         let clipboard = window.navigator().clipboard();
         let _ = clipboard.write_text(text);
     }
+}
+
+fn format_opt_pct(val: Option<f64>) -> String {
+    val.map_or_else(|| "—".to_string(), |v| format!("{v:.1}%"))
+}
+
+fn render_overview_strip(rows: &[RuntimeModelResult]) -> AnyView {
+    let ov = compute_batch_overview(rows);
+    let mean_str = format_opt_pct(ov.mean_accuracy_pct);
+    let med_str = format_opt_pct(ov.median_accuracy_pct);
+    let det_str = if ov.verified_cells > 0 {
+        format!("{}/{}", ov.deterministic_cells, ov.verified_cells)
+    } else {
+        "—".to_string()
+    };
+    view! {
+        <section class="overview-strip">
+            <div class="overview-card">
+                <span class="overview-lbl">"Execution Success"</span>
+                <strong class="overview-val">{format!("{}/{} · {:.1}%", ov.supported_cells, ov.evaluated_cells, ov.success_rate_pct)}</strong>
+                <span class="overview-sub">{format!("{} refused / skipped / error", ov.refused_or_failed_cells)}</span>
+            </div>
+            <div class="overview-card">
+                <span class="overview-lbl">"Mean Answer Accuracy"</span>
+                <strong class="overview-val">{mean_str}</strong>
+                <span class="overview-sub">{format!("across {} scored runs", ov.scored_cells)}</span>
+            </div>
+            <div class="overview-card">
+                <span class="overview-lbl">"Median Answer Accuracy"</span>
+                <strong class="overview-val">{med_str}</strong>
+                <span class="overview-sub">"5-pillar composite (0–100%)"</span>
+            </div>
+            <div class="overview-card">
+                <span class="overview-lbl">"Greedy Determinism (T=0)"</span>
+                <strong class="overview-val">{det_str}</strong>
+                <span class="overview-sub">"repeatable token output"</span>
+            </div>
+        </section>
+    }
+    .into_any()
+}
+
+fn render_accuracy_cell(verification: Option<&VerificationMetrics>) -> AnyView {
+    let Some(v) = verification else {
+        return view! { <span class="cell-sub">"—"</span> }.into_any();
+    };
+    let det_note = if v.deterministic {
+        format!("✓ T=0 ({}×)", v.repeats)
+    } else {
+        format!("⚠ non-det ({}×)", v.repeats)
+    };
+    let Some(acc) = v.answer_accuracy_pct() else {
+        return view! {
+            <div class="cell-sub">"—"</div>
+            <div class="cell-sub">{det_note}</div>
+        }
+        .into_any();
+    };
+    let score_line = match (v.eval_items_passed, v.eval_items_total) {
+        (Some(p), Some(t)) if t > 0 => format!("{acc:.1}% ({p}/{t})"),
+        _ => format!("{acc:.1}%"),
+    };
+    let pct_w = bar_pct(acc, 100.0);
+    let pillar_line = format_pillar_summary(v);
+    view! {
+        <div class="cell-main">{score_line}</div>
+        <div class="bar-track"><div class="bar-fill accuracy" style=format!("width: {pct_w:.1}%")></div></div>
+        {pillar_line.map(|(compact, tip)| view! { <div class="cell-sub" title=tip>{compact}</div> })}
+        <div class="cell-sub">{det_note}</div>
+    }
+    .into_any()
+}
+
+fn extract_stage_display(
+    stages: Option<&mu_bench_schema::StageSplitMetrics>,
+    max_prefill: f64,
+    max_decode: f64,
+) -> (
+    String,
+    String,
+    String,
+    String,
+    f64,
+    String,
+    String,
+    String,
+    String,
+    f64,
+) {
+    match stages {
+        Some(s) => (
+            format!("{:.0} ms", s.load.load_ms.mean),
+            format!("{:.0} MiB", s.load.peak_rss_mib),
+            format!(
+                "{:.1} ± {:.1} ms",
+                s.prefill.ttft_ms.mean, s.prefill.ttft_ms.stddev
+            ),
+            format!(
+                "{:.2} ± {:.2}",
+                s.prefill.prefill_tok_per_s.mean, s.prefill.prefill_tok_per_s.stddev
+            ),
+            bar_pct(s.prefill.prefill_tok_per_s.mean, max_prefill),
+            format!("{:.2} GB/s", s.compute.effective_mem_bw_gbps),
+            format!("{:.1} GOPS", s.compute.estimated_gops),
+            format!("{:.1} ms", s.decode.tpot_ms.mean),
+            format!(
+                "{:.2} ± {:.2}",
+                s.decode.decode_tok_per_s.mean, s.decode.decode_tok_per_s.stddev
+            ),
+            bar_pct(s.decode.decode_tok_per_s.mean, max_decode),
+        ),
+        None => (
+            "—".into(),
+            "—".into(),
+            "—".into(),
+            "—".into(),
+            0.0,
+            "—".into(),
+            "—".into(),
+            "—".into(),
+            "—".into(),
+            0.0,
+        ),
+    }
+}
+
+fn render_stages_row(
+    r: &RuntimeModelResult,
+    prev_model_id: Option<&str>,
+    max_prefill: f64,
+    max_decode: f64,
+) -> AnyView {
+    let is_new_model_group = prev_model_id.is_some_and(|prev| prev != r.model_id);
+    let row_class = if is_new_model_group {
+        "model-group-start"
+    } else {
+        ""
+    };
+    let (badge_txt, badge_cls) = status_badge(r.status);
+    let (
+        load_txt,
+        rss_txt,
+        ttft_txt,
+        pref_txt,
+        pref_pct,
+        bw_txt,
+        gops_txt,
+        tpot_txt,
+        dec_txt,
+        dec_pct,
+    ) = extract_stage_display(r.stages.as_ref(), max_prefill, max_decode);
+    let timing_txt =
+        if r.run_timing.runtime_only_ms() > 0 || r.run_timing.build_and_install_ms() > 0 {
+            format!(
+                "{} / {}",
+                format_duration_ms(r.run_timing.build_and_install_ms()),
+                format_duration_ms(r.run_timing.runtime_only_ms())
+            )
+        } else {
+            "—".to_string()
+        };
+    let diag_txt = r.diagnostic.clone().unwrap_or_default();
+    let acc_cell = render_accuracy_cell(r.verification.as_ref());
+    view! {
+        <tr class=row_class>
+            <td>
+                <div class="cell-main">{r.display_name.clone()}</div>
+                <div class="cell-sub">{format!("W{} · {} · {} · {:.2} GiB", r.wave, r.architecture, r.quantization, r.size_gib)}</div>
+            </td>
+            <td>
+                <div class="cell-main">{r.runtime_id.clone()}</div>
+                <div class="cell-sub">{r.profile_id.clone()}</div>
+            </td>
+            <td>
+                <span class=format!("status-pill {badge_cls}")>{badge_txt}</span>
+                {(!diag_txt.is_empty()).then(|| view! { <div class="diag-note">{diag_txt}</div> })}
+            </td>
+            <td>{acc_cell}</td>
+            <td>
+                <div>{load_txt}</div>
+                <div class="cell-sub">{rss_txt}</div>
+            </td>
+            <td>
+                <div class="cell-main">{format!("{pref_txt} tok/s")}</div>
+                <div class="bar-track"><div class="bar-fill prefill" style=format!("width: {pref_pct:.1}%")></div></div>
+                <div class="cell-sub">{format!("TTFT {ttft_txt}")}</div>
+            </td>
+            <td>
+                <div>{bw_txt}</div>
+                <div class="cell-sub">{gops_txt}</div>
+            </td>
+            <td>
+                <div class="cell-main">{format!("{dec_txt} tok/s")}</div>
+                <div class="bar-track"><div class="bar-fill decode" style=format!("width: {dec_pct:.1}%")></div></div>
+                <div class="cell-sub">{format!("TPOT {tpot_txt}")}</div>
+            </td>
+            <td>{timing_txt}</td>
+        </tr>
+    }
+    .into_any()
+}
+
+fn render_stages_tab(
+    filtered_rows: &[RuntimeModelResult],
+    max_prefill: f64,
+    max_decode: f64,
+) -> AnyView {
+    let rows_view = filtered_rows
+        .iter()
+        .enumerate()
+        .map(|(idx, r)| {
+            let prev = idx
+                .checked_sub(1)
+                .map(|p| filtered_rows[p].model_id.as_str());
+            render_stages_row(r, prev, max_prefill, max_decode)
+        })
+        .collect_view();
+
+    view! {
+        <div class="table-wrap">
+            <table class="data-table">
+                <thead>
+                    <tr>
+                        <th>"Model (Wave · Arch · Quant)"</th>
+                        <th>"Runtime / Profile"</th>
+                        <th>"Status / Outcome"</th>
+                        <th>"Accuracy (5-Pillar)"</th>
+                        <th>"Load (ms / RSS)"</th>
+                        <th>"Prefill (tok/s · TTFT)"</th>
+                        <th>"Compute (BW · GOPS)"</th>
+                        <th>"Decode (tok/s · TPOT)"</th>
+                        <th>"Build / Runtime"</th>
+                    </tr>
+                </thead>
+                <tbody>{rows_view}</tbody>
+            </table>
+        </div>
+    }
+    .into_any()
+}
+
+fn render_accuracy_tab(filtered_rows: &[RuntimeModelResult]) -> AnyView {
+    let rows_view = filtered_rows
+        .iter()
+        .enumerate()
+        .map(|(idx, r)| {
+            let is_new_model_group = idx > 0 && filtered_rows[idx - 1].model_id != r.model_id;
+            let row_class = if is_new_model_group {
+                "model-group-start"
+            } else {
+                ""
+            };
+            let (badge_txt, badge_cls) = status_badge(r.status);
+            let v = r.verification.as_ref();
+            let comp_val = v.and_then(VerificationMetrics::answer_accuracy_pct);
+            let comp_txt = match (
+                comp_val,
+                v.and_then(|m| m.eval_items_passed),
+                v.and_then(|m| m.eval_items_total),
+            ) {
+                (Some(c), Some(p), Some(t)) if t > 0 => format!("{c:.1}% ({p}/{t})"),
+                (Some(c), _, _) => format!("{c:.1}%"),
+                _ => "—".to_string(),
+            };
+            let comp_w = bar_pct(comp_val.unwrap_or(0.0), 100.0);
+            let mmlu_txt = format_opt_pct(v.and_then(|m| m.mmlu_pro_pct));
+            let gsm_txt = format_opt_pct(v.and_then(|m| m.gsm8k_pct));
+            let he_txt = format_opt_pct(v.and_then(|m| m.humaneval_pct));
+            let if_txt = format_opt_pct(v.and_then(|m| m.ifeval_pct));
+            let tqa_txt = format_opt_pct(v.and_then(|m| m.truthfulqa_pct));
+            let det_txt = match v {
+                Some(m) if m.deterministic => format!("Deterministic ({}×)", m.repeats),
+                Some(m) => format!("Non-deterministic ({}×)", m.repeats),
+                None => "—".to_string(),
+            };
+            let digest_txt = v
+                .and_then(|m| m.greedy_token_digest.as_ref())
+                .map(|d| format!("sha:{d}"))
+                .unwrap_or_default();
+            view! {
+                <tr class=row_class>
+                    <td>
+                        <div class="cell-main">{r.display_name.clone()}</div>
+                        <div class="cell-sub">{format!("W{} · {} · {} · {:.2} GiB", r.wave, r.architecture, r.quantization, r.size_gib)}</div>
+                    </td>
+                    <td>
+                        <div class="cell-main">{r.runtime_id.clone()}</div>
+                        <div class="cell-sub">{r.profile_id.clone()}</div>
+                    </td>
+                    <td><span class=format!("status-pill {badge_cls}")>{badge_txt}</span></td>
+                    <td>
+                        <div class="cell-main">{comp_txt}</div>
+                        {comp_val.map(|_| view! { <div class="bar-track"><div class="bar-fill accuracy" style=format!("width: {comp_w:.1}%")></div></div> })}
+                    </td>
+                    <td>{mmlu_txt}</td>
+                    <td>{gsm_txt}</td>
+                    <td>{he_txt}</td>
+                    <td>{if_txt}</td>
+                    <td>{tqa_txt}</td>
+                    <td>
+                        <div>{det_txt}</div>
+                        {(!digest_txt.is_empty()).then(|| view! { <div class="cell-sub"><code>{digest_txt}</code></div> })}
+                    </td>
+                </tr>
+            }
+        })
+        .collect_view();
+
+    view! {
+        <div class="table-wrap">
+            <table class="data-table">
+                <thead>
+                    <tr>
+                        <th>"Model (Wave · Arch · Quant)"</th>
+                        <th>"Runtime / Profile"</th>
+                        <th>"Outcome"</th>
+                        <th>"Composite Accuracy"</th>
+                        <th>"Reasoning (MMLU-Pro)"</th>
+                        <th>"Math (GSM8K)"</th>
+                        <th>"Coding (HumanEval)"</th>
+                        <th>"Instruction (IFEval)"</th>
+                        <th>"Calibration (TruthfulQA)"</th>
+                        <th>"Determinism (T=0)"</th>
+                    </tr>
+                </thead>
+                <tbody>{rows_view}</tbody>
+            </table>
+        </div>
+    }
+    .into_any()
+}
+
+fn render_history_tab(
+    report: &BatchReport,
+    baseline: Option<BatchReport>,
+    filter: &FilterState,
+) -> AnyView {
+    let Some(base_rep) = baseline else {
+        return view! {
+            <div class="empty-panel">
+                "Select a baseline batch in 'Compare Against' above to view month-over-month improvements vs. regressions."
+            </div>
+        }
+        .into_any();
+    };
+    let cmp = compute_regression_report(report, &base_rep);
+    let deltas = filter_comparison(&cmp, filter);
+    view! {
+        <div class="history-panel">
+            <div class="history-summary">
+                <span class="status-pill ok">{format!("{} Improved (>+3%)", cmp.improved_count)}</span>
+                <span class="status-pill ok">{format!("{} Newly Supported", cmp.newly_supported_count)}</span>
+                <span class="status-pill err">{format!("{} Regressed (<-3%)", cmp.regressed_count)}</span>
+                <span class="status-pill err">{format!("{} Newly Broken", cmp.newly_broken_count)}</span>
+                <span class="status-pill ok">{format!("{} Accuracy Improved", cmp.accuracy_improved_count)}</span>
+                <span class="status-pill err">{format!("{} Accuracy Regressed", cmp.accuracy_regressed_count)}</span>
+            </div>
+            <div class="table-wrap">
+                <table class="data-table">
+                    <thead>
+                        <tr>
+                            <th>"Model"</th>
+                            <th>"Runtime"</th>
+                            <th>"Change"</th>
+                            <th>"Accuracy (Base → Cur)"</th>
+                            <th>"Decode (Base → Cur)"</th>
+                            <th>"Prefill (Base → Cur)"</th>
+                            <th>"TTFT Delta"</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {deltas
+                            .into_iter()
+                            .map(|d| {
+                                let (b_txt, b_cls) = transition_badge(d.transition);
+                                let acc_txt = match (d.baseline_accuracy_pct, d.current_accuracy_pct, d.accuracy_delta_pp) {
+                                    (Some(b), Some(c), Some(dp)) => format!("{b:.1}% → {c:.1}% ({dp:+.1} pp)"),
+                                    (None, Some(c), _) => format!("— → {c:.1}%"),
+                                    _ => "—".to_string(),
+                                };
+                                let dec_txt = match (d.baseline_decode_tps, d.current_decode_tps, d.decode_delta_pct) {
+                                    (Some(b), Some(c), Some(p)) => format!("{b:.2} → {c:.2} ({p:+.1}%)"),
+                                    _ => "—".to_string(),
+                                };
+                                let pref_txt = match (d.baseline_prefill_tps, d.current_prefill_tps, d.prefill_delta_pct) {
+                                    (Some(b), Some(c), Some(p)) => format!("{b:.1} → {c:.1} ({p:+.1}%)"),
+                                    _ => "—".to_string(),
+                                };
+                                let ttft_txt = d.ttft_delta_pct.map_or_else(|| "—".to_string(), |p| format!("{p:+.1}%"));
+                                view! {
+                                    <tr>
+                                        <td>{d.display_name.clone()}</td>
+                                        <td>{format!("{} ({})", d.runtime_id, d.profile_id)}</td>
+                                        <td><span class=format!("status-pill {b_cls}")>{b_txt}</span></td>
+                                        <td>{acc_txt}</td>
+                                        <td>{dec_txt}</td>
+                                        <td>{pref_txt}</td>
+                                        <td>{ttft_txt}</td>
+                                    </tr>
+                                }
+                            })
+                            .collect_view()}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    }
+    .into_any()
 }
 
 /// Root Leptos CSR component.
@@ -344,7 +753,7 @@ pub fn App() -> impl IntoView {
                     <div>
                         <h1>"SpacemiT K3 Monthly AI Runtime Benchmark"</h1>
                         <p class="subtitle">
-                            "Stage-split telemetry (Load · Prefill · Compute · Decode), exact source provenance & regression history"
+                            "Stage-split telemetry (Load · Prefill · Compute · Decode), 5-pillar answer accuracy, execution success & regression history"
                         </p>
                     </div>
                 </div>
@@ -366,10 +775,12 @@ pub fn App() -> impl IntoView {
                                             .map(|b| {
                                                 let is_latest = b.batch_id == idx.latest_batch_id;
                                                 let selected = b.batch_id == cur;
+                                                let tot_pairs = b.total_pairs();
+                                                let succ_pct = b.success_rate_pct();
                                                 let label = if is_latest {
-                                                    format!("{} (Latest · {}/{} ok)", b.batch_id, b.supported_pairs, b.total_models)
+                                                    format!("{} (Latest · {}/{} · {:.1}% ok)", b.batch_id, b.supported_pairs, tot_pairs, succ_pct)
                                                 } else {
-                                                    format!("{} ({} ok)", b.batch_id, b.supported_pairs)
+                                                    format!("{} ({}/{} · {:.1}% ok)", b.batch_id, b.supported_pairs, tot_pairs, succ_pct)
                                                 };
                                                 view! {
                                                     <option value=b.batch_id selected=selected>{label}</option>
@@ -456,7 +867,7 @@ pub fn App() -> impl IntoView {
                 let filter = filter_sig.get();
                 let cur_tab_for_chips = tab_sig.get();
                 let kpis = compute_runtime_kpis(&report, &filter);
-                let filtered_rows: Vec<mu_bench_schema::RuntimeModelResult> = filter
+                let filtered_rows: Vec<RuntimeModelResult> = filter
                     .filter_results(&report)
                     .into_iter()
                     .cloned()
@@ -479,6 +890,7 @@ pub fn App() -> impl IntoView {
                 let report_for_history = report.clone();
                 let report_for_repro = report.clone();
                 let report_for_raw = report.clone();
+                let overview_view = render_overview_strip(&filtered_rows);
 
                 let switch_tab = move |next_tab: PortalTab| {
                     set_tab.set(next_tab);
@@ -627,6 +1039,12 @@ pub fn App() -> impl IntoView {
                             }}
                         </button>
                         <button
+                            class=move || if tab_sig.get() == PortalTab::Accuracy { "tab active" } else { "tab" }
+                            on:click=move |_| switch_tab(PortalTab::Accuracy)
+                        >
+                            "Answer Accuracy & Pillars"
+                        </button>
+                        <button
                             class=move || if tab_sig.get() == PortalTab::History { "tab active" } else { "tab" }
                             on:click=move |_| switch_tab(PortalTab::History)
                         >
@@ -646,10 +1064,20 @@ pub fn App() -> impl IntoView {
                         </button>
                     </nav>
 
+                    {overview_view}
+
                     <section class="kpi-grid">
                         {kpis
                             .into_iter()
                             .map(|k| {
+                                let succ_txt = format!("{:.0}% ({}/{})", k.success_rate_pct, k.supported_count, k.total_count);
+                                let mean_acc = format_opt_pct(k.mean_accuracy_pct);
+                                let med_acc = format_opt_pct(k.median_accuracy_pct);
+                                let det_txt = if k.verified_count > 0 {
+                                    format!("{}/{} T=0", k.deterministic_count, k.verified_count)
+                                } else {
+                                    "—".to_string()
+                                };
                                 view! {
                                     <div class="kpi-card">
                                         <div class="kpi-head">
@@ -663,8 +1091,16 @@ pub fn App() -> impl IntoView {
                                         </div>
                                         <div class="kpi-metrics">
                                             <div>
-                                                <span class="lbl">"Supported"</span>
-                                                <strong>{format!("{} / {}", k.supported_count, k.total_count)}</strong>
+                                                <span class="lbl">"Success Rate"</span>
+                                                <strong>{succ_txt}</strong>
+                                            </div>
+                                            <div>
+                                                <span class="lbl">"Mean Accuracy"</span>
+                                                <strong>{mean_acc}</strong>
+                                            </div>
+                                            <div>
+                                                <span class="lbl">"Determinism"</span>
+                                                <strong>{det_txt}</strong>
                                             </div>
                                             <div>
                                                 <span class="lbl">"Median Prefill"</span>
@@ -677,6 +1113,10 @@ pub fn App() -> impl IntoView {
                                             <div>
                                                 <span class="lbl">"Peak DRAM BW"</span>
                                                 <strong>{format!("{:.2} GB/s", k.peak_bw_gbps)}</strong>
+                                            </div>
+                                            <div>
+                                                <span class="lbl">"Median Accuracy"</span>
+                                                <strong>{med_acc}</strong>
                                             </div>
                                             <div>
                                                 <span class="lbl">"Build+Install"</span>
@@ -694,6 +1134,7 @@ pub fn App() -> impl IntoView {
                     </section>
 
                     {move || match tab_sig.get() {
+                        PortalTab::Stages => render_stages_tab(&filtered_rows, max_prefill, max_decode),
                         PortalTab::Progress => {
                             let prog = progress_sig.get();
                             render_progress_tab(
@@ -705,171 +1146,8 @@ pub fn App() -> impl IntoView {
                                 set_report,
                             )
                         }
-                        PortalTab::Stages => {
-                            let rows_view = filtered_rows
-                                .iter()
-                                .enumerate()
-                                .map(|(idx, r)| {
-                                    let is_new_model_group =
-                                        idx > 0 && filtered_rows[idx - 1].model_id != r.model_id;
-                                    let row_class = if is_new_model_group {
-                                        "model-group-start"
-                                    } else {
-                                        ""
-                                    };
-                                    let (badge_txt, badge_cls) = status_badge(r.status);
-                                    let (load_txt, rss_txt, ttft_txt, pref_txt, pref_pct, bw_txt, gops_txt, tpot_txt, dec_txt, dec_pct) =
-                                        match &r.stages {
-                                            Some(s) => (
-                                                format!("{:.0} ms", s.load.load_ms.mean),
-                                                format!("{:.0} MiB", s.load.peak_rss_mib),
-                                                format!("{:.1} ± {:.1} ms", s.prefill.ttft_ms.mean, s.prefill.ttft_ms.stddev),
-                                                format!("{:.2} ± {:.2}", s.prefill.prefill_tok_per_s.mean, s.prefill.prefill_tok_per_s.stddev),
-                                                bar_pct(s.prefill.prefill_tok_per_s.mean, max_prefill),
-                                                format!("{:.2} GB/s", s.compute.effective_mem_bw_gbps),
-                                                format!("{:.1} GOPS", s.compute.estimated_gops),
-                                                format!("{:.1} ms", s.decode.tpot_ms.mean),
-                                                format!("{:.2} ± {:.2}", s.decode.decode_tok_per_s.mean, s.decode.decode_tok_per_s.stddev),
-                                                bar_pct(s.decode.decode_tok_per_s.mean, max_decode),
-                                            ),
-                                            None => (
-                                                "—".into(), "—".into(), "—".into(), "—".into(), 0.0,
-                                                "—".into(), "—".into(), "—".into(), "—".into(), 0.0,
-                                            ),
-                                        };
-                                    let timing_txt = if r.run_timing.runtime_only_ms() > 0 || r.run_timing.build_and_install_ms() > 0 {
-                                        format!(
-                                            "{} / {}",
-                                            format_duration_ms(r.run_timing.build_and_install_ms()),
-                                            format_duration_ms(r.run_timing.runtime_only_ms())
-                                        )
-                                    } else {
-                                        "—".to_string()
-                                    };
-                                    let diag_txt = r.diagnostic.clone().unwrap_or_default();
-                                    view! {
-                                        <tr class=row_class>
-                                            <td>
-                                                <div class="cell-main">{r.display_name.clone()}</div>
-                                                <div class="cell-sub">{format!("W{} · {} · {} · {:.2} GiB", r.wave, r.architecture, r.quantization, r.size_gib)}</div>
-                                            </td>
-                                            <td>
-                                                <div class="cell-main">{r.runtime_id.clone()}</div>
-                                                <div class="cell-sub">{r.profile_id.clone()}</div>
-                                            </td>
-                                            <td>
-                                                <span class=format!("status-pill {badge_cls}")>{badge_txt}</span>
-                                                {(!diag_txt.is_empty()).then(|| view! { <div class="diag-note">{diag_txt}</div> })}
-                                            </td>
-                                            <td>
-                                                <div>{load_txt}</div>
-                                                <div class="cell-sub">{rss_txt}</div>
-                                            </td>
-                                            <td>
-                                                <div class="cell-main">{format!("{pref_txt} tok/s")}</div>
-                                                <div class="bar-track"><div class="bar-fill prefill" style=format!("width: {pref_pct:.1}%")></div></div>
-                                                <div class="cell-sub">{format!("TTFT {ttft_txt}")}</div>
-                                            </td>
-                                            <td>
-                                                <div>{bw_txt}</div>
-                                                <div class="cell-sub">{gops_txt}</div>
-                                            </td>
-                                            <td>
-                                                <div class="cell-main">{format!("{dec_txt} tok/s")}</div>
-                                                <div class="bar-track"><div class="bar-fill decode" style=format!("width: {dec_pct:.1}%")></div></div>
-                                                <div class="cell-sub">{format!("TPOT {tpot_txt}")}</div>
-                                            </td>
-                                            <td>{timing_txt}</td>
-                                        </tr>
-                                    }
-                                })
-                                .collect_view();
-
-                            view! {
-                                <div class="table-wrap">
-                                    <table class="data-table">
-                                        <thead>
-                                            <tr>
-                                                <th>"Model (Wave · Arch · Quant)"</th>
-                                                <th>"Runtime / Profile"</th>
-                                                <th>"Status"</th>
-                                                <th>"Load (ms / RSS)"</th>
-                                                <th>"Prefill (tok/s · TTFT)"</th>
-                                                <th>"Compute (BW · GOPS)"</th>
-                                                <th>"Decode (tok/s · TPOT)"</th>
-                                                <th>"Build / Runtime"</th>
-                                            </tr>
-                                        </thead>
-                                        <tbody>{rows_view}</tbody>
-                                    </table>
-                                </div>
-                            }
-                            .into_any()
-                        }
-                        PortalTab::History => {
-                            let Some(base_rep) = baseline_sig.get() else {
-                                return view! {
-                                    <div class="empty-panel">
-                                        "Select a baseline batch in 'Compare Against' above to view month-over-month improvements vs. regressions."
-                                    </div>
-                                }
-                                .into_any();
-                            };
-                            let cmp = compute_regression_report(&report_for_history, &base_rep);
-                            let deltas = filter_comparison(&cmp, &filter);
-                            view! {
-                                <div class="history-panel">
-                                    <div class="history-summary">
-                                        <span class="status-pill ok">{format!("{} Improved (>+3%)", cmp.improved_count)}</span>
-                                        <span class="status-pill ok">{format!("{} Newly Supported", cmp.newly_supported_count)}</span>
-                                        <span class="status-pill err">{format!("{} Regressed (<-3%)", cmp.regressed_count)}</span>
-                                        <span class="status-pill err">{format!("{} Newly Broken", cmp.newly_broken_count)}</span>
-                                    </div>
-                                    <div class="table-wrap">
-                                        <table class="data-table">
-                                            <thead>
-                                                <tr>
-                                                    <th>"Model"</th>
-                                                    <th>"Runtime"</th>
-                                                    <th>"Change"</th>
-                                                    <th>"Decode (Base → Cur)"</th>
-                                                    <th>"Prefill (Base → Cur)"</th>
-                                                    <th>"TTFT Delta"</th>
-                                                </tr>
-                                            </thead>
-                                            <tbody>
-                                                {deltas
-                                                    .into_iter()
-                                                    .map(|d| {
-                                                        let (b_txt, b_cls) = transition_badge(d.transition);
-                                                        let dec_txt = match (d.baseline_decode_tps, d.current_decode_tps, d.decode_delta_pct) {
-                                                            (Some(b), Some(c), Some(p)) => format!("{b:.2} → {c:.2} ({p:+.1}%)"),
-                                                            _ => "—".to_string(),
-                                                        };
-                                                        let pref_txt = match (d.baseline_prefill_tps, d.current_prefill_tps, d.prefill_delta_pct) {
-                                                            (Some(b), Some(c), Some(p)) => format!("{b:.1} → {c:.1} ({p:+.1}%)"),
-                                                            _ => "—".to_string(),
-                                                        };
-                                                        let ttft_txt = d.ttft_delta_pct.map_or_else(|| "—".to_string(), |p| format!("{p:+.1}%"));
-                                                        view! {
-                                                            <tr>
-                                                                <td>{d.display_name.clone()}</td>
-                                                                <td>{format!("{} ({})", d.runtime_id, d.profile_id)}</td>
-                                                                <td><span class=format!("status-pill {b_cls}")>{b_txt}</span></td>
-                                                                <td>{dec_txt}</td>
-                                                                <td>{pref_txt}</td>
-                                                                <td>{ttft_txt}</td>
-                                                            </tr>
-                                                        }
-                                                    })
-                                                    .collect_view()}
-                                            </tbody>
-                                        </table>
-                                    </div>
-                                </div>
-                            }
-                            .into_any()
-                        }
+                        PortalTab::Accuracy => render_accuracy_tab(&filtered_rows),
+                        PortalTab::History => render_history_tab(&report_for_history, baseline_sig.get(), &filter),
                         PortalTab::Reproduce => {
                             let cards = filter
                                 .filter_runtimes(&report_for_repro)

@@ -231,6 +231,45 @@ pub struct VerificationMetrics {
     /// `TruthfulQA` percentage.
     #[serde(default)]
     pub truthfulqa_pct: Option<f64>,
+    /// Number of 5-pillar evaluation items passed.
+    #[serde(default)]
+    pub eval_items_passed: Option<u32>,
+    /// Total 5-pillar evaluation items evaluated.
+    #[serde(default)]
+    pub eval_items_total: Option<u32>,
+}
+
+impl VerificationMetrics {
+    /// Resolve overall answer accuracy (`0..=100`%) from `capability_score_pct`,
+    /// mean of present pillar percentages, or raw `eval_items_passed / eval_items_total`.
+    #[must_use]
+    pub fn answer_accuracy_pct(&self) -> Option<f64> {
+        if let Some(score) = self.capability_score_pct.filter(|v| v.is_finite()) {
+            return Some(score);
+        }
+        let pillars: Vec<f64> = [
+            self.mmlu_pro_pct,
+            self.gsm8k_pct,
+            self.humaneval_pct,
+            self.ifeval_pct,
+            self.truthfulqa_pct,
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|v| v.is_finite())
+        .collect();
+        if !pillars.is_empty() {
+            #[allow(clippy::cast_precision_loss)]
+            let denom = pillars.len() as f64;
+            return Some(pillars.iter().sum::<f64>() / denom);
+        }
+        match (self.eval_items_passed, self.eval_items_total) {
+            (Some(passed), Some(total)) if total > 0 => {
+                Some((f64::from(passed) / f64::from(total)) * 100.0)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Wall-clock workflow phase durations separating build/install from benchmark-only runtime.

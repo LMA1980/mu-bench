@@ -6,11 +6,13 @@ mod pin;
 mod progress;
 mod s3;
 
+use std::fs;
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::Utc;
-use clap::{Parser, Subcommand};
+use clap::{ArgAction, Parser, Subcommand};
+use mu_bench_schema::{EvalItemResponse, parse_eval_suite_jsonl, score_verification};
 
 #[derive(Parser)]
 #[command(
@@ -48,10 +50,31 @@ enum Commands {
         repeats: u32,
         #[arg(long)]
         resume: bool,
+        /// Re-run supported cells that are missing 5-pillar answer accuracy metrics.
+        #[arg(long)]
+        refresh_missing_accuracy: bool,
+        /// Skip fetch/build/install when staged runtime binaries already exist.
+        #[arg(long)]
+        skip_build: bool,
         #[arg(long)]
         merge: bool,
         #[arg(long)]
         publish_s3: bool,
+    },
+    /// Score captured 5-pillar evaluation responses into `VerificationMetrics` JSON.
+    ScoreEval {
+        #[arg(long)]
+        dataset: PathBuf,
+        #[arg(long)]
+        responses: PathBuf,
+        #[arg(long, default_value_t = 3)]
+        repeats: u32,
+        #[arg(long, default_value_t = false, action = ArgAction::Set)]
+        deterministic: bool,
+        #[arg(long)]
+        digest: Option<String>,
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Pin thread affinity (with conditional `/proc/set_ai_thread`) and exec target command.
     AiPin {
@@ -114,6 +137,8 @@ fn main() -> Result<()> {
             wave,
             repeats,
             resume,
+            refresh_missing_accuracy,
+            skip_build,
             merge,
             publish_s3,
         } => {
@@ -127,6 +152,8 @@ fn main() -> Result<()> {
                 wave_filter: wave,
                 repeats,
                 resume,
+                refresh_missing_accuracy,
+                skip_build,
                 merge,
                 publish_s3,
             };
@@ -139,6 +166,14 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+        Commands::ScoreEval {
+            dataset,
+            responses,
+            repeats,
+            deterministic,
+            digest,
+            out,
+        } => run_score_eval(&dataset, &responses, repeats, deterministic, digest, &out),
         Commands::AiPin {
             mask,
             ai_thread,
@@ -167,6 +202,43 @@ fn main() -> Result<()> {
             full_catalog,
         ),
     }
+}
+
+fn run_score_eval(
+    dataset: &std::path::Path,
+    responses: &std::path::Path,
+    repeats: u32,
+    deterministic: bool,
+    digest: Option<String>,
+    out: &std::path::Path,
+) -> Result<()> {
+    let ds_raw = fs::read_to_string(dataset)
+        .with_context(|| format!("failed reading eval dataset {}", dataset.display()))?;
+    let items = parse_eval_suite_jsonl(&ds_raw)?;
+    let resp_raw = fs::read_to_string(responses)
+        .with_context(|| format!("failed reading eval responses {}", responses.display()))?;
+    let parsed_responses: Vec<EvalItemResponse> = serde_json::from_str(&resp_raw)
+        .with_context(|| format!("invalid JSON in {}", responses.display()))?;
+    let clean_digest = digest.and_then(|d| {
+        let t = d.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    });
+    let metrics = score_verification(
+        &items,
+        &parsed_responses,
+        repeats,
+        deterministic,
+        clean_digest,
+    );
+    if let Some(parent) = out.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(out, serde_json::to_string_pretty(&metrics)?)?;
+    Ok(())
 }
 
 fn run_import_markdown(

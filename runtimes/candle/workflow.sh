@@ -45,13 +45,19 @@ case "${CMD}" in
       echo '{"status":"skipped","diagnostic":"checkpoint file not staged"}' > "${OUT_DIR}/raw_exec.json"
       exit 0
     fi
+    rm -f "${OUT_DIR}/eval_responses.json" "${OUT_DIR}/verification.json"
+    EVAL_ARGS=()
+    if [[ -n "${MU_BENCH_EVAL_DATASET:-}" && -f "${MU_BENCH_EVAL_DATASET}" ]]; then
+      EVAL_ARGS+=(--eval-dataset "${MU_BENCH_EVAL_DATASET}" --eval-out "${OUT_DIR}/eval_responses.json")
+    fi
     set +e
     mu_run_pinned "${STAGE_DIR}/bin/candle-k3-bench" \
       --model "${MODEL_FILE}" \
       --prompt-tokens "${MU_BENCH_PROMPT_TOKENS:-128}" \
       --gen-tokens "${MU_BENCH_GEN_TOKENS:-64}" \
       --repeats "${MU_BENCH_REPEATS:-3}" \
-      --threads "${MU_BENCH_THREADS:-8}" > "${OUT_DIR}/raw_exec.json" 2> "${OUT_DIR}/candle_stderr.log"
+      --threads "${MU_BENCH_THREADS:-8}" \
+      "${EVAL_ARGS[@]}" > "${OUT_DIR}/raw_exec.json" 2> "${OUT_DIR}/candle_stderr.log"
     RC=$?
     set -e
     if [[ ! -s "${OUT_DIR}/raw_exec.json" ]]; then
@@ -62,9 +68,20 @@ err = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace").st
 pathlib.Path(sys.argv[3]).write_text(json.dumps({"supported": False, "status": "runtime_error", "diagnostic": err or f"exit code {rc}"}), encoding="utf-8")
 PY
     fi
+    if [[ -s "${OUT_DIR}/eval_responses.json" && -n "${MU_BENCH_EVAL_DATASET:-}" && -f "${MU_BENCH_EVAL_DATASET}" && -n "${MU_BENCH_AI_PIN:-}" && -x "${MU_BENCH_AI_PIN}" ]]; then
+      DET="$(python3 -c "import json; print('true' if json.load(open('${OUT_DIR}/raw_exec.json')).get('deterministic') else 'false')")"
+      DIGEST="$(python3 -c "import json; print(json.load(open('${OUT_DIR}/raw_exec.json')).get('greedy_token_digest') or '')")"
+      "${MU_BENCH_AI_PIN}" score-eval \
+        --dataset "${MU_BENCH_EVAL_DATASET}" \
+        --responses "${OUT_DIR}/eval_responses.json" \
+        --repeats "${MU_BENCH_REPEATS:-3}" \
+        --deterministic "${DET}" \
+        --digest "${DIGEST}" \
+        --out "${OUT_DIR}/verification.json" || true
+    fi
     ;;
   measure)
-    python3 - "${OUT_DIR}/raw_exec.json" "${OUT_DIR}/stage_metrics.json" "${MU_BENCH_SIZE_GIB:-0}" "${MU_BENCH_ACTIVE_PARAMS_B:-0}" "${MU_BENCH_PROMPT_TOKENS:-128}" "${MU_BENCH_GEN_TOKENS:-64}" "${MU_BENCH_REPEATS:-3}" <<'PY'
+    python3 - "${OUT_DIR}/raw_exec.json" "${OUT_DIR}/stage_metrics.json" "${MU_BENCH_SIZE_GIB:-0}" "${MU_BENCH_ACTIVE_PARAMS_B:-0}" "${MU_BENCH_PROMPT_TOKENS:-128}" "${MU_BENCH_GEN_TOKENS:-64}" "${MU_BENCH_REPEATS:-3}" "${OUT_DIR}/verification.json" <<'PY'
 import json, pathlib, sys
 raw = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 out_p = pathlib.Path(sys.argv[2])
@@ -73,6 +90,7 @@ active_b = float(sys.argv[4])
 p_tok = int(sys.argv[5])
 g_tok = int(sys.argv[6])
 repeats = int(sys.argv[7])
+verif_p = pathlib.Path(sys.argv[8])
 
 if not raw.get("supported", False):
     out_p.write_text(json.dumps({"status": raw.get("status", "runtime_error"), "diagnostic": raw.get("diagnostic")}), encoding="utf-8")
@@ -95,6 +113,20 @@ gops = 2.0 * active_b * pref_m if active_b > 0 and pref_m > 0 else 0.0
 def stat(m, s=0.0):
     return {"mean": m, "stddev": s, "min": max(0.0, m - s), "max": m + s, "p50": m, "p95": m + s, "samples": repeats}
 
+verif = None
+if verif_p.is_file():
+    try:
+        verif = json.loads(verif_p.read_text(encoding="utf-8"))
+    except Exception:
+        verif = None
+if verif is None and "deterministic" in raw:
+    verif = {
+        "repeats": repeats,
+        "deterministic": bool(raw.get("deterministic", False)),
+        "greedy_token_digest": raw.get("greedy_token_digest"),
+        "capability_score_pct": None,
+    }
+
 doc = {
     "status": "supported",
     "diagnostic": None,
@@ -104,7 +136,7 @@ doc = {
         "compute": {"forward_ms_per_token": tpot, "effective_mem_bw_gbps": bw, "estimated_gops": gops, "encode_latency_ms": None, "items_per_s": None},
         "decode": {"generated_tokens": g_tok, "decode_ms": stat(dec_ms), "tpot_ms": stat(tpot), "decode_tok_per_s": stat(dec_m, dec_sd)},
     },
-    "verification": None,
+    "verification": verif,
 }
 out_p.write_text(json.dumps(doc, indent=2), encoding="utf-8")
 PY
