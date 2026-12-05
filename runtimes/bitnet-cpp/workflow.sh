@@ -36,15 +36,20 @@ case "${CMD}" in
       -DLLAMA_BUILD_TOOLS=ON \
       -DLLAMA_BUILD_EXAMPLES=ON \
       -DLLAMA_BUILD_SERVER=ON \
+      -DLLAMA_BUILD_UI=OFF \
       -DLLAMA_CURL=OFF \
       -DLLAMA_BUILD_TESTS=OFF \
       -DCMAKE_SYSTEM_IGNORE_PATH="/usr/local;/usr/local/lib;/usr/local/include"
     cmake --build "${BUILD_DIR}" --target llama-bench llama-cli -j "$(nproc)"
+    cmake --build "${BUILD_DIR}" --target llama-completion -j "$(nproc)" || true
     cmake --build "${BUILD_DIR}" --target llama-server -j "$(nproc)" || true
     ;;
   install)
     install -m 755 "${BUILD_DIR}/bin/llama-bench" "${STAGE_DIR}/bin/llama-bench"
     install -m 755 "${BUILD_DIR}/bin/llama-cli" "${STAGE_DIR}/bin/llama-cli"
+    if [[ -x "${BUILD_DIR}/bin/llama-completion" ]]; then
+      install -m 755 "${BUILD_DIR}/bin/llama-completion" "${STAGE_DIR}/bin/llama-completion"
+    fi
     if [[ -x "${BUILD_DIR}/bin/llama-server" ]]; then
       install -m 755 "${BUILD_DIR}/bin/llama-server" "${STAGE_DIR}/bin/llama-server"
     fi
@@ -53,7 +58,7 @@ case "${CMD}" in
     mu_detect_cc_cxx
     CC_VER="$("${CC}" --version | head -n1)"
     mu_emit_technical_config "${OUT_DIR}/technical_config.json" "${CC_VER}" \
-      '["-DCMAKE_BUILD_TYPE=Release","-DBITNET_ARM_TL1=OFF","-DBITNET_X86_TL2=OFF","-DGGML_RVV=ON","-DGGML_NATIVE=OFF","-DLLAMA_BUILD_COMMON=ON","-DLLAMA_BUILD_TOOLS=ON","-DLLAMA_BUILD_EXAMPLES=ON","-DLLAMA_BUILD_SERVER=ON","-DBUILD_SHARED_LIBS=OFF","-DROW_BLOCK_SIZE=4","-DCOL_BLOCK_SIZE=128","-DPARALLEL_SIZE=4"]' \
+      '["-DCMAKE_BUILD_TYPE=Release","-DBITNET_ARM_TL1=OFF","-DBITNET_X86_TL2=OFF","-DGGML_RVV=ON","-DGGML_NATIVE=OFF","-DLLAMA_BUILD_COMMON=ON","-DLLAMA_BUILD_TOOLS=ON","-DLLAMA_BUILD_EXAMPLES=ON","-DLLAMA_BUILD_SERVER=ON","-DLLAMA_BUILD_UI=OFF","-DBUILD_SHARED_LIBS=OFF","-DROW_BLOCK_SIZE=4","-DCOL_BLOCK_SIZE=128","-DPARALLEL_SIZE=4"]' \
       "${MU_BENCH_RUNTIME_FLAGS_JSON:-[]}"
     ;;
   execute)
