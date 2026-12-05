@@ -240,7 +240,7 @@ doc = {
     "status": "supported",
     "diagnostic": None,
     "stages": {
-        "load": {"load_ms": stat(loads), "repack_ms": None, "weights_mib": size_gib * 1024.0, "peak_rss_mib": rss_mib},
+        "load": {"load_ms": stats(loads), "repack_ms": None, "weights_mib": size_gib * 1024.0, "peak_rss_mib": rss_mib},
         "prefill": {"prompt_tokens": p_tok, "ttft_ms": stats(p_ms), "prefill_ms": stats(p_ms), "prefill_tok_per_s": p_st},
         "compute": {"forward_ms_per_token": (1000.0 / d_st["mean"]) if d_st["mean"] > 0 else 0.0, "effective_mem_bw_gbps": bw, "estimated_gops": gops, "encode_latency_ms": None, "items_per_s": None},
         "decode": {"generated_tokens": g_tok, "decode_ms": stats(d_ms), "tpot_ms": stats(tpot or [0.0]), "decode_tok_per_s": d_st},

@@ -172,7 +172,7 @@ impl GgufTokenizer {
                 format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n")
             }
             Some(tpl) if tpl.contains("<|start_header_id|>") => {
-                format!("<|start_header_id|>user<|end_header_id|>\n\n{prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n")
+                format!("<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n{prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n")
             }
             Some(tpl) if tpl.contains("[INST]") => {
                 format!("[INST] {prompt} [/INST]")
@@ -193,6 +193,7 @@ impl GgufTokenizer {
             // Encode special markers cleanly if present in vocabulary
             let mut rest = formatted.as_str();
             let markers = [
+                "<|begin_of_text|>",
                 "<|im_start|>",
                 "<|im_end|>",
                 "<|start_header_id|>",
