@@ -37,38 +37,48 @@ pub fn exec_pinned(mask_hex: &str, ai_thread: bool, command: &[String]) -> Resul
     use std::path::Path;
     use std::process::Command;
 
+    const X100_MASK: u64 = 0x00FF;
+    const A100_MASK: u64 = 0xFF00;
+
     if command.is_empty() {
         bail!("ai-pin requires a command after '--'");
     }
     let mask = parse_cpu_mask(mask_hex)?;
+    let has_ai_proc = Path::new("/proc/set_ai_thread").exists();
+    let spans_both_clusters = (mask & X100_MASK) != 0 && (mask & A100_MASK) != 0;
 
-    if ai_thread && Path::new("/proc/set_ai_thread").exists() {
-        // SAFETY: `syscall(SYS_gettid)` has no side effects and returns the calling kernel TID.
-        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
-        if tid > 0 {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .open("/proc/set_ai_thread")
-                .context("failed opening /proc/set_ai_thread")?;
-            let payload = format!("{tid}\n");
-            f.write_all(payload.as_bytes())
-                .context("failed writing TID to /proc/set_ai_thread")?;
-        }
-    }
-
-    // SAFETY: `cpu_set_t` is POD zero-initialized, populated via `CPU_SET` for valid CPU indices `< 64`.
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        for cpu in 0..64 {
-            if (mask & (1u64 << cpu)) != 0 {
-                libc::CPU_SET(cpu, &mut set);
+    // On HMP kernels with `/proc/set_ai_thread`, a single thread cannot hold both X100 and A100
+    // affinity bits simultaneously; let HMP-aware runtimes pin their own per-cluster workers.
+    if !(has_ai_proc && spans_both_clusters) {
+        if ai_thread && (mask & A100_MASK) != 0 && has_ai_proc {
+            // SAFETY: `syscall(SYS_gettid)` has no side effects and returns the calling kernel TID.
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+            if tid > 0 {
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .open("/proc/set_ai_thread")
+                    .context("failed opening /proc/set_ai_thread")?;
+                let payload = format!("{tid}\n");
+                f.write_all(payload.as_bytes())
+                    .context("failed writing TID to /proc/set_ai_thread")?;
             }
         }
-        let rc = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw const set);
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("sched_setaffinity failed in ai-pin");
+
+        // SAFETY: `cpu_set_t` is POD zero-initialized, populated via `CPU_SET` for valid CPU indices `< 64`.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_ZERO(&mut set);
+            for cpu in 0..64 {
+                if (mask & (1u64 << cpu)) != 0 {
+                    libc::CPU_SET(cpu, &mut set);
+                }
+            }
+            let rc =
+                libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw const set);
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("sched_setaffinity failed in ai-pin");
+            }
         }
     }
 
