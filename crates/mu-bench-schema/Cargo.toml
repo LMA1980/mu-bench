@@ -1,0 +1,16 @@
+[package]
+name = "mu-bench-schema"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Stage-split AI benchmark telemetry schemas, provenance lockfiles, and sanitizer"
+license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
