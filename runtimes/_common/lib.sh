@@ -86,12 +86,28 @@ root = pathlib.Path(sys.argv[1])
 tag = sys.argv[2]
 repo, _, variant = tag.partition(":")
 variant = variant or "latest"
-for base in [root / "manifests" / "registry.ollama.ai" / "library" / repo / variant,
-             root / "ollama" / "manifests" / "registry.ollama.ai" / "library" / repo / variant]:
+parts = repo.split("/")
+if len(parts) == 1:
+    rel_v1 = pathlib.Path("registry.ollama.ai") / "library" / parts[0] / variant
+    rel_v2 = pathlib.Path("ollama.com") / "library" / parts[0] / variant
+elif len(parts) == 2:
+    rel_v1 = pathlib.Path("registry.ollama.ai") / parts[0] / parts[1] / variant
+    rel_v2 = pathlib.Path("ollama.com") / parts[0] / parts[1] / variant
+else:
+    rel_v1 = pathlib.Path(*parts) / variant
+    rel_v2 = pathlib.Path(*parts) / variant
+
+candidates = [
+    root / "manifests" / rel_v1,
+    root / "ollama" / "manifests" / rel_v1,
+    root / "manifests-v2" / rel_v2,
+    root / "ollama" / "manifests-v2" / rel_v2,
+]
+for base in candidates:
     if base.is_file():
         data = json.loads(base.read_text(encoding="utf-8"))
         for layer in data.get("layers", []):
-            if layer.get("mediaType") == "application/vnd.ollama.image.model":
+            if str(layer.get("mediaType", "")).startswith("application/vnd.ollama.image.model"):
                 digest = layer["digest"].replace(":", "-")
                 for blob_dir in [root / "blobs", root / "ollama" / "blobs"]:
                     cand = blob_dir / digest
