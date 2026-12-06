@@ -208,7 +208,7 @@ fn build_runtime_kpi(rt: &RuntimeBuildRecord, report: &BatchReport) -> RuntimeKp
         .iter()
         .filter(|r| r.runtime_id == rt.runtime_id && r.profile_id == rt.profile_id)
         .collect();
-    let total_count = rows.len().max(report.models.len());
+    let total_count = rows.len();
     let supported: Vec<&RuntimeModelResult> = rows
         .iter()
         .copied()
@@ -506,6 +506,50 @@ pub fn filter_progress_matrix<'a>(
     }
 
     FilteredProgressMatrix { columns, rows }
+}
+
+/// Return `true` when the frontend should fetch `results.json` and `index.json` alongside `progress.json`.
+#[must_use]
+pub fn should_refresh_results(
+    progress: &BatchProgressReport,
+    prev_finished: usize,
+    have_results: usize,
+    have_runtimes: usize,
+) -> bool {
+    !progress.state.is_running()
+        || progress.finished_cells != prev_finished
+        || have_results < progress.finished_cells
+        || (have_runtimes == 0 && !progress.columns.is_empty())
+}
+
+/// Summarize currently executing column(s) for display in the live campaign banner.
+#[must_use]
+pub fn summarize_active_execution(progress: &BatchProgressReport) -> Option<String> {
+    let active: Vec<String> = progress
+        .columns
+        .iter()
+        .filter(|c| c.status == CellProgressStatus::Processing)
+        .map(|c| match (&c.active_phase, &c.active_model_id) {
+            (Some(phase), Some(model_id)) => {
+                format!(
+                    "{phase} {model_id} · {} ({})",
+                    c.runtime_display_name, c.profile_display_name
+                )
+            }
+            (Some(phase), None) => {
+                format!(
+                    "{phase} · {} ({})",
+                    c.runtime_display_name, c.profile_display_name
+                )
+            }
+            _ => format!("{} ({})", c.runtime_display_name, c.profile_display_name),
+        })
+        .collect();
+    if active.is_empty() {
+        None
+    } else {
+        Some(active.join(" | "))
+    }
 }
 
 /// Compute normalized percentage bar width (`0..=100`) for stage visualization.

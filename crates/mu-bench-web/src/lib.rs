@@ -21,7 +21,7 @@ mod tests {
     use crate::view_model::{
         PortalTab, ProgressRowFilter, bar_pct, compute_batch_overview, compute_runtime_kpis,
         filter_comparison, filter_progress_matrix, format_duration_ms, format_pillar_summary,
-        progress_badge, status_badge,
+        progress_badge, should_refresh_results, status_badge, summarize_active_execution,
     };
 
     fn sample_runtime_and_result() -> (RuntimeBuildRecord, RuntimeModelResult) {
@@ -345,5 +345,72 @@ mod tests {
         let fin_rt_a = filter_progress_matrix(&progress, &filter, ProgressRowFilter::FinishedOnly);
         assert_eq!(fin_rt_a.columns.len(), 1);
         assert_eq!(fin_rt_a.rows.len(), 2);
+    }
+
+    #[test]
+    fn runtime_kpi_uses_evaluated_count_and_live_refresh_helpers_work_under_miri() {
+        use mu_bench_schema::ModelEntry;
+
+        let (rt, res_ok) = sample_runtime_and_result();
+        let mut res_err = res_ok.clone();
+        res_err.model_id = "m2".to_string();
+        res_err.display_name = "Model 2".to_string();
+        res_err.status = ResultStatus::UnsupportedArch;
+
+        // Catalog lists 3 models, while only 2 have been evaluated so far.
+        let models = ["m1", "m2", "m3"]
+            .into_iter()
+            .map(|id| ModelEntry {
+                id: id.to_string(),
+                display_name: id.to_string(),
+                wave: 1,
+                family: "Test".to_string(),
+                architecture: "qwen2".to_string(),
+                quantization: "Q4_K_M".to_string(),
+                format: "GGUF".to_string(),
+                size_gib: 0.5,
+                active_params_b: 0.5,
+                checkpoint_filename: format!("{id}.gguf"),
+                upstream_hf_repo: String::new(),
+                ollama_tag: None,
+                source_license: "MIT".to_string(),
+                modality: mu_bench_schema::ModelModality::CausalLm,
+                default_n_ctx: 2048,
+                prompt_tokens: vec![128],
+                gen_tokens: 64,
+                structural_unsupported_reason: None,
+            })
+            .collect();
+
+        let report = BatchReport {
+            schema_version: "1.0.0".to_string(),
+            batch_id: "2026-12".to_string(),
+            generated_at_utc: "2026-12-01T01:00:00Z".to_string(),
+            hardware_target: HardwareTargetSummary::default(),
+            runtimes: vec![rt],
+            models,
+            results: vec![res_ok, res_err],
+        };
+        let mut filter = FilterState::default();
+        filter
+            .selected_runtimes
+            .insert("llama-cpp-spacemit".to_string());
+        let kpis = compute_runtime_kpis(&report, &filter);
+        assert_eq!(kpis.len(), 1);
+        assert_eq!(kpis[0].supported_count, 1);
+        assert_eq!(kpis[0].total_count, 2);
+        assert!((kpis[0].success_rate_pct - 50.0).abs() < 1e-6);
+
+        let progress = sample_progress_matrix();
+        // Same finished_cells as prev_finished, but results.json lags behind (1 < 2).
+        assert!(should_refresh_results(&progress, 2, 1, 2));
+        // Caught up (2 == 2) and still running -> no redundant results fetch.
+        assert!(!should_refresh_results(&progress, 2, 2, 2));
+        // Phase 1 initial runtime list arrived in progress.json while report.runtimes is still empty.
+        assert!(should_refresh_results(&progress, 2, 2, 0));
+
+        let active = summarize_active_execution(&progress).expect("active summary");
+        assert!(active.contains("execute qwen3:0.6b"));
+        assert!(active.contains("Runtime B (A100)"));
     }
 }
