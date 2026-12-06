@@ -359,7 +359,10 @@ mu_eval_llama_cpp() {
   fi
 
   local srv_bin="${stage_dir}/bin/llama-server"
-  local cli_bin="${stage_dir}/bin/llama-cli"
+  local cli_bin="${stage_dir}/bin/llama-completion"
+  if [[ ! -x "${cli_bin}" ]]; then
+    cli_bin="${stage_dir}/bin/llama-cli"
+  fi
   local mask="${MU_BENCH_MASK:-0x00FF}"
   local ime="${MU_BENCH_IME:-false}"
 
@@ -459,24 +462,59 @@ if os.path.isfile(srv_bin) and os.access(srv_bin, os.X_OK):
         log_fh.close()
 
 if not responses and os.path.isfile(cli_bin) and os.access(cli_bin, os.X_OK):
+    eval_budget_s = int(os.environ.get("MU_BENCH_EVAL_TIMEOUT_SECS", "600"))
+    deadline = time.monotonic() + eval_budget_s
+    unsupported_no_cnv = False
+
     def run_cli(prompt_text):
+        global unsupported_no_cnv
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or unsupported_no_cnv:
+            return ""
+        per_prompt_timeout = min(90, max(5, int(remaining)))
         cmd = pin_prefix() + [
             cli_bin, "-m", model_file, "-t", str(threads), "-c", "512", "-n", "48",
             "--temp", "0", "--seed", "42", "-no-cnv", "--simple-io", "--log-disable", "-p", prompt_text,
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
-        txt = res.stdout.strip()
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=per_prompt_timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            stdout, stderr = proc.communicate()
+            stdout = stdout or ""
+            stderr = stderr or ""
+        combined = f"{stdout}\n{stderr}"
+        if "--no-conversation is not supported by llama-cli" in combined:
+            unsupported_no_cnv = True
+            return ""
+        txt = stdout.strip()
         if txt.startswith(prompt_text):
             txt = txt[len(prompt_text):].strip()
         return txt
 
     for it in items:
+        if time.monotonic() >= deadline or unsupported_no_cnv:
+            break
         try:
             out = run_cli(it["prompt"])
         except Exception:
             out = ""
+        if unsupported_no_cnv:
+            responses = []
+            break
         responses.append({"id": it["id"], "output": out})
-    if responses:
+    if responses and time.monotonic() < deadline and not unsupported_no_cnv:
         first_out = responses[0]["output"]
         try:
             rep_out = run_cli(items[0]["prompt"])

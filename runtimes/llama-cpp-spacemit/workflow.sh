@@ -58,15 +58,20 @@ PY
       -DGGML_SPACEMIT=ON \
       -DGGML_RVV=ON \
       -DGGML_NATIVE=OFF \
+      -DLLAMA_BUILD_UI=OFF \
       -DLLAMA_CURL=OFF \
       -DLLAMA_BUILD_TESTS=OFF \
       -DSPERT_DIR="${SPERT_DIR}"
     cmake --build "${BUILD_DIR}" --target llama-bench llama-cli -j "$(nproc)"
+    cmake --build "${BUILD_DIR}" --target llama-completion -j "$(nproc)" || true
     cmake --build "${BUILD_DIR}" --target llama-server -j "$(nproc)" || true
     ;;
   install)
     install -m 755 "${BUILD_DIR}/bin/llama-bench" "${STAGE_DIR}/bin/llama-bench"
     install -m 755 "${BUILD_DIR}/bin/llama-cli" "${STAGE_DIR}/bin/llama-cli"
+    if [[ -x "${BUILD_DIR}/bin/llama-completion" ]]; then
+      install -m 755 "${BUILD_DIR}/bin/llama-completion" "${STAGE_DIR}/bin/llama-completion"
+    fi
     if [[ -x "${BUILD_DIR}/bin/llama-server" ]]; then
       install -m 755 "${BUILD_DIR}/bin/llama-server" "${STAGE_DIR}/bin/llama-server"
     fi
