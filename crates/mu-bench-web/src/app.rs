@@ -17,7 +17,8 @@ use wasm_bindgen_futures::spawn_local;
 use crate::view_model::{
     PortalTab, ProgressRowFilter, bar_pct, compute_batch_overview, compute_runtime_kpis,
     filter_comparison, filter_progress_matrix, format_duration_ms, format_pillar_summary,
-    progress_badge, status_badge, transition_badge,
+    progress_badge, should_refresh_results, status_badge, summarize_active_execution,
+    transition_badge,
 };
 
 type IntervalEntry = (i32, Closure<dyn FnMut()>);
@@ -26,8 +27,19 @@ thread_local! {
     static PROGRESS_POLLER: RefCell<Option<IntervalEntry>> = const { RefCell::new(None) };
 }
 
+#[derive(Clone, Copy)]
+struct LiveRefreshSignals {
+    progress: ReadSignal<Option<BatchProgressReport>>,
+    set_progress: WriteSignal<Option<BatchProgressReport>>,
+    report: ReadSignal<Option<BatchReport>>,
+    set_report: WriteSignal<Option<BatchReport>>,
+    set_index: WriteSignal<Option<BatchIndex>>,
+    set_filter: WriteSignal<FilterState>,
+}
+
 async fn fetch_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
     let resp = Request::get(url)
+        .cache(web_sys::RequestCache::NoStore)
         .send()
         .await
         .map_err(|e| format!("Network error fetching {url}: {e}"))?;
@@ -37,6 +49,54 @@ async fn fetch_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, Stri
     resp.json::<T>()
         .await
         .map_err(|e| format!("JSON decode error for {url}: {e}"))
+}
+
+async fn refresh_active_batch(batch_id: String, force_results: bool, sigs: LiveRefreshSignals) {
+    let prev_finished = sigs
+        .progress
+        .get_untracked()
+        .map_or(0, |p| p.finished_cells);
+    let (have_results, have_runtimes, prev_generated_at) = sigs
+        .report
+        .get_untracked()
+        .map_or((0, 0, String::new()), |r| {
+            (r.results.len(), r.runtimes.len(), r.generated_at_utc)
+        });
+    let p_url = format!("/data/batches/{batch_id}/progress.json");
+    let need_results = if let Ok(prog) = fetch_json::<BatchProgressReport>(&p_url).await {
+        let need = force_results
+            || should_refresh_results(&prog, prev_finished, have_results, have_runtimes);
+        sigs.set_progress.set(Some(prog));
+        need
+    } else {
+        force_results
+    };
+
+    if need_results {
+        let r_url = format!("/data/batches/{batch_id}/results.json");
+        if let Ok(rep) = fetch_json::<BatchReport>(&r_url).await {
+            let changed = force_results
+                || rep.results.len() != have_results
+                || rep.runtimes.len() != have_runtimes
+                || rep.generated_at_utc != prev_generated_at;
+            if changed {
+                if have_runtimes == 0
+                    && !rep.runtimes.is_empty()
+                    && read_query_param("runtimes").is_none()
+                {
+                    sigs.set_filter.update(|f| {
+                        for rt in &rep.runtimes {
+                            f.selected_runtimes.insert(rt.runtime_id.clone());
+                        }
+                    });
+                }
+                sigs.set_report.set(Some(rep));
+            }
+        }
+        if let Ok(idx) = fetch_json::<BatchIndex>("/data/batches/index.json").await {
+            sigs.set_index.set(Some(idx));
+        }
+    }
 }
 
 async fn fetch_batch_report_and_progress(
@@ -542,6 +602,14 @@ pub fn App() -> impl IntoView {
     let has_explicit_tab = read_query_param("tab").is_some();
     let (tab_sig, set_tab) = signal::<PortalTab>(initial_tab);
     let (copied_sig, set_copied) = signal::<Option<String>>(None);
+    let refresh_sigs = LiveRefreshSignals {
+        progress: progress_sig,
+        set_progress,
+        report: report_sig,
+        set_report,
+        set_index,
+        set_filter,
+    };
 
     let extra_prog_runtimes = Memo::new(move |_| {
         progress_sig
@@ -568,25 +636,7 @@ pub fn App() -> impl IntoView {
             if active_batch.is_empty() {
                 return;
             }
-            spawn_local(async move {
-                let prev_finished = progress_sig.get_untracked().map_or(0, |p| p.finished_cells);
-                let p_url = format!("/data/batches/{active_batch}/progress.json");
-                if let Ok(prog) = fetch_json::<BatchProgressReport>(&p_url).await {
-                    let completed = !prog.state.is_running();
-                    let advanced = prog.finished_cells != prev_finished;
-                    set_progress.set(Some(prog));
-                    if completed || advanced {
-                        let r_url = format!("/data/batches/{active_batch}/results.json");
-                        if let Ok(rep) = fetch_json::<BatchReport>(&r_url).await {
-                            set_report.set(Some(rep));
-                        }
-                        if let Ok(idx) = fetch_json::<BatchIndex>("/data/batches/index.json").await
-                        {
-                            set_index.set(Some(idx));
-                        }
-                    }
-                }
-            });
+            spawn_local(refresh_active_batch(active_batch, false, refresh_sigs));
         }) as Box<dyn FnMut()>);
         if let Ok(handle) = window.set_interval_with_callback_and_timeout_and_arguments_0(
             cb.as_ref().unchecked_ref(),
@@ -908,6 +958,14 @@ pub fn App() -> impl IntoView {
                         next_tab,
                     );
                 };
+                let live_banner_view = if cur_tab_for_chips == PortalTab::Progress {
+                    None
+                } else {
+                    progress_sig
+                        .get()
+                        .filter(|p| p.state.is_running())
+                        .map(|p| render_live_banner(&p, switch_tab, refresh_sigs))
+                };
 
                 view! {
                     <section class="hw-strip">
@@ -1070,6 +1128,8 @@ pub fn App() -> impl IntoView {
                         </button>
                     </nav>
 
+                    {live_banner_view}
+
                     {overview_view}
 
                     <section class="kpi-grid">
@@ -1148,8 +1208,7 @@ pub fn App() -> impl IntoView {
                                 &filter_for_progress,
                                 prog_row_filter_sig.get(),
                                 set_prog_row_filter,
-                                set_progress,
-                                set_report,
+                                refresh_sigs,
                             )
                         }
                         PortalTab::Accuracy => render_accuracy_tab(&filtered_rows),
@@ -1236,13 +1295,55 @@ pub fn App() -> impl IntoView {
     }
 }
 
+fn render_live_banner(
+    progress: &BatchProgressReport,
+    switch_tab: impl Fn(PortalTab) + Copy + 'static,
+    refresh_sigs: LiveRefreshSignals,
+) -> AnyView {
+    let total = progress.total_cells.max(1);
+    #[allow(clippy::cast_precision_loss)]
+    let fin_pct = (progress.finished_cells as f64 / total as f64) * 100.0;
+    let active_line = summarize_active_execution(progress);
+    let bid = progress.batch_id.clone();
+
+    view! {
+        <div class="prog-strip live-banner">
+            <div class="prog-stats">
+                <span class="prog-pill processing">"RUNNING · auto-refresh 5s"</span>
+                <span>
+                    <strong>{format!("{} / {}", progress.finished_cells, progress.total_cells)}</strong>
+                    {format!(" cells finished ({fin_pct:.1}%)")}
+                </span>
+                {active_line.map(|txt| view! { <span class="live-active-cell">{format!("Active: {txt}")}</span> })}
+                <span class="cell-sub">{format!("Updated: {}", progress.updated_at_utc)}</span>
+            </div>
+            <div class="prog-controls">
+                <button
+                    class="chip-action"
+                    on:click=move |_| switch_tab(PortalTab::Progress)
+                >
+                    "View Progress Matrix"
+                </button>
+                <button
+                    class="chip-action"
+                    on:click=move |_| {
+                        spawn_local(refresh_active_batch(bid.clone(), true, refresh_sigs));
+                    }
+                >
+                    "Refresh Now"
+                </button>
+            </div>
+        </div>
+    }
+    .into_any()
+}
+
 fn render_progress_tab(
     progress_opt: Option<&BatchProgressReport>,
     filter: &FilterState,
     row_filter: ProgressRowFilter,
     set_row_filter: WriteSignal<ProgressRowFilter>,
-    set_progress: WriteSignal<Option<BatchProgressReport>>,
-    set_report: WriteSignal<Option<BatchReport>>,
+    refresh_sigs: LiveRefreshSignals,
 ) -> AnyView {
     let Some(progress) = progress_opt else {
         return view! {
@@ -1252,13 +1353,7 @@ fn render_progress_tab(
     };
 
     let filtered = filter_progress_matrix(progress, filter, row_filter);
-    let header_view = render_progress_header(
-        progress,
-        row_filter,
-        set_row_filter,
-        set_progress,
-        set_report,
-    );
+    let header_view = render_progress_header(progress, row_filter, set_row_filter, refresh_sigs);
     let table_view = render_progress_matrix_table(progress, &filtered);
 
     view! {
@@ -1274,8 +1369,7 @@ fn render_progress_header(
     progress: &BatchProgressReport,
     row_filter: ProgressRowFilter,
     set_row_filter: WriteSignal<ProgressRowFilter>,
-    set_progress: WriteSignal<Option<BatchProgressReport>>,
-    set_report: WriteSignal<Option<BatchReport>>,
+    refresh_sigs: LiveRefreshSignals,
 ) -> AnyView {
     let total = progress.total_cells.max(1);
     #[allow(clippy::cast_precision_loss)]
@@ -1327,20 +1421,7 @@ fn render_progress_header(
                     <button
                         class="chip-action"
                         on:click=move |_| {
-                            let bid = refresh_batch.clone();
-                            spawn_local(async move {
-                                let p_url = format!("/data/batches/{bid}/progress.json");
-                                if let Ok(p) = fetch_json::<BatchProgressReport>(&p_url).await {
-                                    let done = !p.state.is_running();
-                                    set_progress.set(Some(p));
-                                    if done {
-                                        let r_url = format!("/data/batches/{bid}/results.json");
-                                        if let Ok(r) = fetch_json::<BatchReport>(&r_url).await {
-                                            set_report.set(Some(r));
-                                        }
-                                    }
-                                }
-                            });
+                            spawn_local(refresh_active_batch(refresh_batch.clone(), true, refresh_sigs));
                         }
                     >
                         "Refresh Now"

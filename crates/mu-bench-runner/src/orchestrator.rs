@@ -206,16 +206,8 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
     let self_bin = std::env::current_exe().ok();
     let eval_dataset_raw = opts.config_dir.join("eval_suite.jsonl");
     let eval_dataset = fs::canonicalize(&eval_dataset_raw).unwrap_or(eval_dataset_raw);
-    let prev_report = (opts.resume || opts.merge || opts.skip_build)
-        .then(|| load_existing_batch_report(&batch_dir))
-        .flatten();
-
-    let (mut existing_results, existing_runtimes) = collect_existing_state(
-        prev_report.as_ref(),
-        &batch_dir.join("manifest.json"),
-        opts.resume,
-        opts.refresh_missing_accuracy,
-    );
+    let (prev_report, mut existing_results, existing_runtimes) =
+        load_prior_campaign_state(opts, &batch_dir, &catalog, &sanitizer);
     let mut progress_pub = init_progress_publisher(
         opts,
         &batch_dir,
@@ -255,6 +247,7 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
         &checkpoint_path,
         &sanitizer,
         s3_cfg.as_ref(),
+        true,
         "initial",
     )?;
 
@@ -291,6 +284,29 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
     )
 }
 
+fn load_prior_campaign_state(
+    opts: &RunOptions,
+    batch_dir: &Path,
+    catalog: &ModelCatalog,
+    sanitizer: &SanitizerConfig,
+) -> (Option<BatchReport>, ResultKeyMap, RuntimeRecordMap) {
+    let loaded = (opts.resume || opts.merge || opts.skip_build)
+        .then(|| load_existing_batch_report(batch_dir))
+        .flatten();
+    let prev_report = if opts.resume {
+        recover_uncheckpointed_cells_into_report(loaded, opts, catalog, sanitizer)
+    } else {
+        loaded
+    };
+    let (existing_results, existing_runtimes) = collect_existing_state(
+        prev_report.as_ref(),
+        &batch_dir.join("manifest.json"),
+        opts.resume,
+        opts.refresh_missing_accuracy,
+    );
+    (prev_report, existing_results, existing_runtimes)
+}
+
 fn filter_catalog_and_registry(
     registry: &RuntimeRegistry,
     catalog: &ModelCatalog,
@@ -320,6 +336,13 @@ fn filter_catalog_and_registry(
     (selected_models, selected_runtimes)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellEvalOutcome {
+    ReusedExisting,
+    StaticRefusal,
+    Executed,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_model_wave_loop(
     ctx: &CampaignContext<'_>,
@@ -335,14 +358,47 @@ fn run_model_wave_loop(
     progress_pub: &mut ProgressPublisher,
 ) -> Result<()> {
     for model in selected_models {
-        let mut model_touched = false;
-        for prep in prepared_profiles.iter_mut() {
-            let (cell, freshly_evaluated) =
-                evaluate_model_for_profile(ctx, model, prep, existing_results, progress_pub)?;
-            model_touched |= freshly_evaluated;
+        let mut dirty_static_snapshot = false;
+        for prof_idx in 0..prepared_profiles.len() {
+            let (cell, outcome) = evaluate_model_for_profile(
+                ctx,
+                model,
+                &mut prepared_profiles[prof_idx],
+                existing_results,
+                progress_pub,
+            )?;
+            let cell_status = cell.status;
+            let rt_id = prepared_profiles[prof_idx].rt.id.clone();
+            let prof_id = prepared_profiles[prof_idx].profile.id.clone();
             results.push(cell);
+            match outcome {
+                CellEvalOutcome::Executed => {
+                    // Publish results/index BEFORE flushing progress.json so pollers never observe
+                    // an incremented finished_cells count while results.json is still stale.
+                    publish_mid_run_snapshot(
+                        ctx.opts,
+                        prev_report,
+                        prepared_profiles,
+                        selected_models,
+                        results,
+                        registry,
+                        catalog,
+                        checkpoint_path,
+                        ctx.sanitizer,
+                        s3_cfg,
+                        false,
+                        &format!("{}:{rt_id}:{prof_id}", model.id),
+                    )?;
+                    progress_pub.mark_cell_finished(&model.id, &rt_id, &prof_id, cell_status, true);
+                    dirty_static_snapshot = false;
+                }
+                CellEvalOutcome::StaticRefusal => {
+                    dirty_static_snapshot = true;
+                }
+                CellEvalOutcome::ReusedExisting => {}
+            }
         }
-        if model_touched {
+        if dirty_static_snapshot {
             publish_mid_run_snapshot(
                 ctx.opts,
                 prev_report,
@@ -354,8 +410,10 @@ fn run_model_wave_loop(
                 checkpoint_path,
                 ctx.sanitizer,
                 s3_cfg,
+                false,
                 &model.id,
             )?;
+            let _ = progress_pub.flush();
         }
     }
     Ok(())
@@ -426,6 +484,7 @@ fn publish_mid_run_snapshot(
     checkpoint_path: &Path,
     sanitizer: &SanitizerConfig,
     s3_cfg: Option<&S3Config>,
+    include_static_dirs: bool,
     label: &str,
 ) -> Result<()> {
     let snap = build_snapshot_report(
@@ -438,9 +497,14 @@ fn publish_mid_run_snapshot(
         catalog,
     );
     let _ = fs::write(checkpoint_path, serde_json::to_string_pretty(&snap)?);
-    if let Err(err) =
-        write_and_publish_batch_artifacts(&snap, &opts.work_dir, sanitizer, s3_cfg, false)
-    {
+    if let Err(err) = write_and_publish_batch_artifacts(
+        &snap,
+        &opts.work_dir,
+        sanitizer,
+        s3_cfg,
+        false,
+        include_static_dirs,
+    ) {
         eprintln!("warning: mid-run snapshot publication ({label}) failed: {err:#}");
     }
     Ok(())
@@ -591,7 +655,15 @@ fn prepare_single_runtime<'a>(
     fs::create_dir_all(&out_dir)?;
 
     let wf_sh = ctx.repo_root.join(&rt.workflow_dir).join("workflow.sh");
-    let staged_ready = ctx.opts.skip_build && has_staged_binary(&stage_dir);
+    let same_batch_built = ctx.opts.resume
+        && !ctx.opts.merge
+        && !rt.profiles.is_empty()
+        && rt.profiles.iter().all(|p| {
+            ctx.existing_runtimes
+                .get(&(rt.id.clone(), p.id.clone()))
+                .is_some_and(|rec| rec.status == ResultStatus::Supported)
+        });
+    let staged_ready = (ctx.opts.skip_build || same_batch_built) && has_staged_binary(&stage_dir);
     let prev_timing = rt
         .profiles
         .first()
@@ -790,7 +862,7 @@ fn evaluate_model_for_profile(
     prep: &mut PreparedProfile<'_>,
     existing_results: &mut ResultKeyMap,
     progress_pub: &mut ProgressPublisher,
-) -> Result<(RuntimeModelResult, bool)> {
+) -> Result<(RuntimeModelResult, CellEvalOutcome)> {
     let ck_key = (
         model.id.clone(),
         prep.rt.id.clone(),
@@ -807,7 +879,7 @@ fn evaluate_model_for_profile(
             prev.status,
             false,
         );
-        return Ok((prev, false));
+        return Ok((prev, CellEvalOutcome::ReusedExisting));
     }
 
     if let Some(static_cell) = static_refusal_cell(model, prep) {
@@ -818,7 +890,7 @@ fn evaluate_model_for_profile(
             static_cell.status,
             false,
         );
-        return Ok((static_cell, true));
+        return Ok((static_cell, CellEvalOutcome::StaticRefusal));
     }
 
     let model_out = prep.prof_out.join(&model.id);
@@ -859,8 +931,7 @@ fn evaluate_model_for_profile(
     prep.runtime_only_sum_ms = prep.runtime_only_sum_ms.saturating_add(exec_ms);
 
     let cell = build_executed_cell(ctx, model, prep, &model_out, exec_ms, exec_res);
-    progress_pub.mark_cell_finished(&model.id, &prep.rt.id, &prep.profile.id, cell.status, true);
-    Ok((cell, true))
+    Ok((cell, CellEvalOutcome::Executed))
 }
 
 fn static_refusal_cell(
@@ -1070,7 +1141,8 @@ fn finalize_and_publish_batch_with_progress(
     s3_cfg: Option<&S3Config>,
     progress_pub: Option<&mut ProgressPublisher>,
 ) -> Result<BatchReport> {
-    let report = write_and_publish_batch_artifacts(raw_report, work_dir, sanitizer, s3_cfg, true)?;
+    let report =
+        write_and_publish_batch_artifacts(raw_report, work_dir, sanitizer, s3_cfg, true, true)?;
     let batch_dir = work_dir.join("batches").join(&report.batch_id);
     if let Some(pub_ref) = progress_pub {
         pub_ref.finish_batch(&report)?;
@@ -1087,6 +1159,7 @@ fn write_and_publish_batch_artifacts(
     sanitizer: &SanitizerConfig,
     s3_cfg: Option<&S3Config>,
     strict_s3: bool,
+    include_static_dirs: bool,
 ) -> Result<BatchReport> {
     let mut val = serde_json::to_value(raw_report)?;
     sanitize_json_value(&mut val, sanitizer);
@@ -1154,6 +1227,7 @@ fn write_and_publish_batch_artifacts(
             &index_json,
             &repro_dir,
             &locks_dir,
+            include_static_dirs,
         );
         if strict_s3 {
             res?;
@@ -1296,6 +1370,7 @@ fn upload_batch_to_s3(
     index_json: &str,
     repro_dir: &Path,
     locks_dir: &Path,
+    include_static_dirs: bool,
 ) -> Result<()> {
     s3::put_object(
         cfg,
@@ -1315,20 +1390,22 @@ fn upload_batch_to_s3(
         "text/csv",
         csv_body.as_bytes(),
     )?;
-    for (dir, sub, mime) in [
-        (repro_dir, "reproduce", "text/x-shellscript"),
-        (locks_dir, "locks", "text/plain"),
-    ] {
-        for entry in fs::read_dir(dir)? {
-            let p = entry?.path();
-            if p.is_file() {
-                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    s3::put_object(
-                        cfg,
-                        &format!("batches/{batch_id}/{sub}/{name}"),
-                        mime,
-                        &fs::read(&p)?,
-                    )?;
+    if include_static_dirs {
+        for (dir, sub, mime) in [
+            (repro_dir, "reproduce", "text/x-shellscript"),
+            (locks_dir, "locks", "text/plain"),
+        ] {
+            for entry in fs::read_dir(dir)? {
+                let p = entry?.path();
+                if p.is_file() {
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        s3::put_object(
+                            cfg,
+                            &format!("batches/{batch_id}/{sub}/{name}"),
+                            mime,
+                            &fs::read(&p)?,
+                        )?;
+                    }
                 }
             }
         }
@@ -1572,6 +1649,108 @@ pub(crate) fn load_existing_batch_report(batch_dir: &Path) -> Option<BatchReport
         (Some(base), None) | (None, Some(base)) => Some(base),
         (None, None) => None,
     }
+}
+
+fn recover_uncheckpointed_cells_into_report(
+    prev_report: Option<BatchReport>,
+    opts: &RunOptions,
+    catalog: &ModelCatalog,
+    sanitizer: &SanitizerConfig,
+) -> Option<BatchReport> {
+    let progress_path = opts
+        .work_dir
+        .join("batches")
+        .join(&opts.batch_id)
+        .join("progress.json");
+    let Ok(progress_raw) = fs::read_to_string(&progress_path) else {
+        return prev_report;
+    };
+    let Ok(progress) = serde_json::from_str::<BatchProgressReport>(&progress_raw) else {
+        return prev_report;
+    };
+
+    let catalog_map: HashMap<&str, &ModelEntry> =
+        catalog.models.iter().map(|m| (m.id.as_str(), m)).collect();
+    let mut existing_keys: BTreeSet<(String, String, String)> = prev_report
+        .as_ref()
+        .map(|rep| {
+            rep.results
+                .iter()
+                .map(|r| {
+                    (
+                        r.model_id.clone(),
+                        r.runtime_id.clone(),
+                        r.profile_id.clone(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut recovered = Vec::new();
+    for row in &progress.rows {
+        let Some(model) = catalog_map.get(row.model_id.as_str()) else {
+            continue;
+        };
+        for cell in &row.cells {
+            if cell.status != CellProgressStatus::Finished {
+                continue;
+            }
+            let key = (
+                row.model_id.clone(),
+                cell.runtime_id.clone(),
+                cell.profile_id.clone(),
+            );
+            if existing_keys.contains(&key) {
+                continue;
+            }
+            let metrics_path = opts
+                .work_dir
+                .join("runtime-runs")
+                .join(&cell.runtime_id)
+                .join(&cell.profile_id)
+                .join(&row.model_id)
+                .join("stage_metrics.json");
+            let Ok(raw_metrics) = fs::read_to_string(&metrics_path) else {
+                continue;
+            };
+            let Ok(measured) = serde_json::from_str::<MeasuredOutput>(&raw_metrics) else {
+                continue;
+            };
+            existing_keys.insert(key);
+            recovered.push(RuntimeModelResult {
+                model_id: model.id.clone(),
+                display_name: model.display_name.clone(),
+                wave: model.wave,
+                family: model.family.clone(),
+                architecture: model.architecture.clone(),
+                quantization: model.quantization.clone(),
+                size_gib: model.size_gib,
+                runtime_id: cell.runtime_id.clone(),
+                profile_id: cell.profile_id.clone(),
+                status: measured.status,
+                diagnostic: measured.diagnostic.map(|d| sanitize_text(&d, sanitizer)),
+                stages: measured.stages,
+                verification: measured.verification,
+                run_timing: WorkflowTiming::default(),
+            });
+        }
+    }
+
+    if recovered.is_empty() {
+        return prev_report;
+    }
+    let mut base = prev_report.unwrap_or_else(|| BatchReport {
+        schema_version: "1.0.0".to_string(),
+        batch_id: opts.batch_id.clone(),
+        generated_at_utc: Utc::now().to_rfc3339(),
+        hardware_target: hardware_summary(),
+        runtimes: Vec::new(),
+        models: Vec::new(),
+        results: Vec::new(),
+    });
+    base.results.extend(recovered);
+    Some(base)
 }
 
 fn merge_models(
@@ -2039,7 +2218,7 @@ case "${{1:-}}" in
     echo '{{}}' > "${{MU_BENCH_OUT_DIR}}/technical_config.json"
     ;;
   execute)
-    if [[ "${{MU_BENCH_MODEL_ID:-}}" == "m2" && -f "{}" ]]; then
+    if [[ "${{MU_BENCH_RUNTIME_ID}}" == "rt-a" && "${{MU_BENCH_MODEL_ID:-}}" == "m2" && -f "{}" ]]; then
       python3 -c "import json,pathlib; d=json.loads(pathlib.Path('{}').read_text()); pathlib.Path('{}').write_text(str(len(d['models']))+':'+str(len(d['results'])))"
     fi
     ;;
@@ -2097,6 +2276,185 @@ esac
 
         // Verify incremental results.json published after m1 already contained all 2 catalog models + 2 results.
         assert_eq!(fs::read_to_string(&snapshot_check_path).unwrap(), "2:2");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn per_cell_snapshot_streams_before_next_runtime_on_same_model() {
+        let root =
+            std::env::temp_dir().join(format!("mu_bench_per_cell_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cfg_dir = root.join("config");
+        let work_dir = root.join("work");
+        write_test_configs(&cfg_dir, &root);
+
+        fs::create_dir_all(&work_dir).unwrap();
+        let mid_model_check_path = work_dir.join("mid_model_results_count.txt");
+        let batch_results = work_dir
+            .join("batches")
+            .join("2026-12")
+            .join("results.json");
+
+        for rt in ["rt-a", "rt-b"] {
+            let wf_sh = root.join("runtimes").join(rt).join("workflow.sh");
+            let script = format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p "${{MU_BENCH_OUT_DIR}}"
+case "${{1:-}}" in
+  fetch)
+    echo '{{"short_sha":"abc12345"}}' > "${{MU_BENCH_OUT_DIR}}/provenance.json"
+    ;;
+  configure)
+    echo '{{}}' > "${{MU_BENCH_OUT_DIR}}/technical_config.json"
+    ;;
+  execute)
+    if [[ "${{MU_BENCH_RUNTIME_ID}}" == "rt-b" && "${{MU_BENCH_MODEL_ID:-}}" == "m1" && -f "{}" ]]; then
+      python3 -c "import json,pathlib; d=json.loads(pathlib.Path('{}').read_text()); pathlib.Path('{}').write_text(str(len(d['results'])) + ':' + ','.join(r['runtime_id'] for r in d['results']))"
+    fi
+    ;;
+  measure)
+    echo '{{"status":"skipped","diagnostic":"ok"}}' > "${{MU_BENCH_OUT_DIR}}/stage_metrics.json"
+    ;;
+esac
+"#,
+                batch_results.display(),
+                batch_results.display(),
+                mid_model_check_path.display()
+            );
+            fs::write(&wf_sh, script).unwrap();
+        }
+
+        let opts = RunOptions {
+            config_dir: cfg_dir,
+            work_dir: work_dir.clone(),
+            batch_id: "2026-12".to_string(),
+            runtime_filter: None,
+            model_filter: Some(vec!["m1".to_string()]),
+            wave_filter: None,
+            repeats: 1,
+            resume: false,
+            refresh_missing_accuracy: false,
+            skip_build: false,
+            merge: false,
+            publish_s3: false,
+        };
+        let report = run_campaign(&opts).unwrap();
+        assert_eq!(report.results.len(), 2);
+        assert_eq!(fs::read_to_string(&mid_model_check_path).unwrap(), "1:rt-a");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resume_recovers_uncheckpointed_finished_cells_from_stage_metrics() {
+        use mu_bench_schema::{BatchProgressReport, CellProgressStatus, ProgressInit};
+
+        let root =
+            std::env::temp_dir().join(format!("mu_bench_recover_cell_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cfg_dir = root.join("config");
+        let work_dir = root.join("work");
+        write_test_configs(&cfg_dir, &root);
+
+        let (reg, cat) = validate_config(&cfg_dir).unwrap();
+        let batch_dir = work_dir.join("batches").join("2026-12");
+        fs::create_dir_all(&batch_dir).unwrap();
+
+        let existing = BatchReport {
+            schema_version: "1.0.0".to_string(),
+            batch_id: "2026-12".to_string(),
+            generated_at_utc: "2026-12-01T00:00:00Z".to_string(),
+            hardware_target: HardwareTargetSummary::default(),
+            runtimes: vec![sample_runtime_record("rt-a", "p1")],
+            models: cat.models.clone(),
+            results: Vec::new(),
+        };
+        fs::write(
+            batch_dir.join("results.json"),
+            serde_json::to_string_pretty(&existing).unwrap(),
+        )
+        .unwrap();
+
+        let selected_rts: Vec<_> = reg.enabled_runtimes().into_iter().cloned().collect();
+        let mut progress = BatchProgressReport::from_catalog_and_report(ProgressInit {
+            batch_id: "2026-12",
+            state: mu_bench_schema::BatchLifecycleState::Running,
+            now_utc: "2026-12-01T00:00:00Z",
+            selected_runtimes: &selected_rts,
+            selected_models: &cat.models,
+            prev_report: Some(&existing),
+            catalog: &cat,
+            registry: &reg,
+            preserve_selected_existing: true,
+        });
+        progress.set_cell_status(
+            "m1",
+            "rt-a",
+            "p1",
+            CellProgressStatus::Finished,
+            Some(ResultStatus::Supported),
+            "2026-12-01T00:01:00Z",
+        );
+        fs::write(
+            batch_dir.join("progress.json"),
+            serde_json::to_string_pretty(&progress).unwrap(),
+        )
+        .unwrap();
+
+        let metrics_dir = work_dir.join("runtime-runs/rt-a/p1/m1");
+        fs::create_dir_all(&metrics_dir).unwrap();
+        fs::write(
+            metrics_dir.join("stage_metrics.json"),
+            r#"{"status":"supported","diagnostic":"recovered-on-disk"}"#,
+        )
+        .unwrap();
+
+        let log_path = work_dir.join("exec_calls.log");
+        let wf_sh = root.join("runtimes/rt-a/workflow.sh");
+        let script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p "${{MU_BENCH_OUT_DIR}}"
+echo "${{1:-}}:${{MU_BENCH_MODEL_ID:-}}" >> "{}"
+case "${{1:-}}" in
+  fetch) echo '{{"short_sha":"abc12345"}}' > "${{MU_BENCH_OUT_DIR}}/provenance.json" ;;
+  configure) echo '{{}}' > "${{MU_BENCH_OUT_DIR}}/technical_config.json" ;;
+  measure) echo '{{"status":"skipped","diagnostic":"should-not-rerun"}}' > "${{MU_BENCH_OUT_DIR}}/stage_metrics.json" ;;
+esac
+"#,
+            log_path.display()
+        );
+        fs::write(&wf_sh, script).unwrap();
+
+        let opts = RunOptions {
+            config_dir: cfg_dir,
+            work_dir: work_dir.clone(),
+            batch_id: "2026-12".to_string(),
+            runtime_filter: Some(vec!["rt-a".to_string()]),
+            model_filter: Some(vec!["m1".to_string()]),
+            wave_filter: None,
+            repeats: 1,
+            resume: true,
+            refresh_missing_accuracy: false,
+            skip_build: false,
+            merge: false,
+            publish_s3: false,
+        };
+        let resumed = run_campaign(&opts).unwrap();
+        let m1_a = resumed
+            .results
+            .iter()
+            .find(|r| r.model_id == "m1" && r.runtime_id == "rt-a")
+            .unwrap();
+        assert_eq!(m1_a.status, ResultStatus::Supported);
+        assert_eq!(m1_a.diagnostic.as_deref(), Some("recovered-on-disk"));
+        let log = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            !log.contains("execute:m1"),
+            "expected recovered cell not to re-execute, log={log}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
