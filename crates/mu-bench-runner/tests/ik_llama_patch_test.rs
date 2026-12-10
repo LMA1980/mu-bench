@@ -12,7 +12,8 @@ fn write_fixture_file(root: &Path, rel: &str, content: &str) {
 
 fn create_upstream_fixture(src_dir: &Path) {
     create_ggml_fixtures(src_dir);
-    create_iqk_and_llama_fixtures(src_dir);
+    create_iqk_quantize_fixture(src_dir);
+    create_iqk_dispatch_and_llama_fixtures(src_dir);
 }
 
 fn create_ggml_fixtures(src_dir: &Path) {
@@ -54,7 +55,7 @@ fn create_ggml_fixtures(src_dir: &Path) {
     );
 }
 
-fn create_iqk_and_llama_fixtures(src_dir: &Path) {
+fn create_iqk_quantize_fixture(src_dir: &Path) {
     write_fixture_file(
         src_dir,
         "ggml/src/iqk/iqk_quantize.cpp",
@@ -101,9 +102,29 @@ fn create_iqk_and_llama_fixtures(src_dir: &Path) {
          }\n\
          }\n\
          \n\
-         void quantize_row_q8_1_x4(const float * x, void * vy, int64_t k) {}\n",
+         void quantize_row_q8_1_x4(const float * x, void * vy, int64_t k) {}\n\
+         \n\
+         static void repack_q8_KV(int64_t nrows, int64_t n_per_row, const char * cx, char * cy, bool online) {\n\
+         \x20   for (int ib = 0; ib < n_per_row/16; ++ib) {\n\
+         #ifdef __AVX2__\n\
+         \x20       (void) ib;\n\
+         #elif defined __ARM_NEON\n\
+         \x20           vst1q_s8_x2(qy + 96 + 128*ib, m3);\n\
+         #else\n\
+         \x20           // TODO\n\
+         \x20           for (int l = 0; l < 4; ++l) {\n\
+         \x20               for (int k = 0; k < 8; ++k) for (int i = 0; i < 4; ++i) {\n\
+         \x20                   y[ib].qs[32*l+4*k+i+  0] = x8[k][ib].qs[i+4*l+ 0];\n\
+         \x20                   y[ib].qs[32*l+4*k+i+128] = x8[k][ib].qs[i+4*l+16];\n\
+         \x20               }\n\
+         \x20           }\n\
+         #endif\n\
+         \x20   }\n\
+         }\n",
     );
+}
 
+fn create_iqk_dispatch_and_llama_fixtures(src_dir: &Path) {
     // Exercise CRLF normalization as present in upstream ik_llama.cpp.
     write_fixture_file(
         src_dir,
@@ -195,6 +216,8 @@ fn ik_llama_riscv64_patcher_is_idempotent_and_records_provenance() {
 
     let iqk_q = fs::read_to_string(src_dir.join("ggml/src/iqk/iqk_quantize.cpp")).unwrap();
     assert_eq!(iqk_q.matches("#elif defined(__AVX2__)").count(), 2);
+    assert!(iqk_q.contains("qy[128 * ib + 32 * l + 4 * k + i] = x8[k][16 * ib + 4 * l + i];"));
+    assert!(!iqk_q.contains("y[ib].qs[32*l+4*k+i"));
 
     let iqk_mm = fs::read_to_string(src_dir.join("ggml/src/iqk/iqk_mul_mat.cpp")).unwrap();
     assert!(iqk_mm.contains("iqk_topk_moe"));

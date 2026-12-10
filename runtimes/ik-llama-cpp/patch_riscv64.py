@@ -311,8 +311,36 @@ def _patch_iqk_quantize(text: str, rel_path: str) -> str:
         "\n"
         "void quantize_row_q8_1_x4("
     )
-    return _replace_once(
+    text = _replace_once(
         text, rel_path, old_q8_1_close, new_q8_1_close, "q8_1_x4_T scalar fallback"
+    )
+
+    old_repack_q8_kv = (
+        "            vst1q_s8_x2(qy + 96 + 128*ib, m3);\n"
+        "#else\n"
+        "            // TODO\n"
+        "            for (int l = 0; l < 4; ++l) {\n"
+        "                for (int k = 0; k < 8; ++k) for (int i = 0; i < 4; ++i) {\n"
+        "                    y[ib].qs[32*l+4*k+i+  0] = x8[k][ib].qs[i+4*l+ 0];\n"
+        "                    y[ib].qs[32*l+4*k+i+128] = x8[k][ib].qs[i+4*l+16];\n"
+        "                }\n"
+        "            }\n"
+        "#endif"
+    )
+    new_repack_q8_kv = (
+        "            vst1q_s8_x2(qy + 96 + 128*ib, m3);\n"
+        "#else\n"
+        "            for (int l = 0; l < 4; ++l) {\n"
+        "                for (int k = 0; k < 8; ++k) {\n"
+        "                    for (int i = 0; i < 4; ++i) {\n"
+        "                        qy[128 * ib + 32 * l + 4 * k + i] = x8[k][16 * ib + 4 * l + i];\n"
+        "                    }\n"
+        "                }\n"
+        "            }\n"
+        "#endif"
+    )
+    return _replace_once(
+        text, rel_path, old_repack_q8_kv, new_repack_q8_kv, "repack_q8_KV scalar fallback"
     )
 
 
