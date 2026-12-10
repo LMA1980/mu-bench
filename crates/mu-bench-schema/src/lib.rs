@@ -18,8 +18,8 @@ pub use config::{
 };
 pub use error::SchemaError;
 pub use eval::{
-    EvalDatasetItem, EvalItemResponse, PILLAR_SUITES, parse_eval_suite_jsonl, score_eval_item,
-    score_verification,
+    EvalDatasetItem, EvalItemResponse, PILLAR_SUITES, default_eval_suite, parse_eval_suite_jsonl,
+    rescore_verification, score_eval_item, score_verification,
 };
 pub use filter::{FilterState, StatusFilter, cmp_model_runtime_key, cmp_model_then_runtime};
 pub use history::{
@@ -27,8 +27,9 @@ pub use history::{
     compute_regression_report, export_results_csv,
 };
 pub use metrics::{
-    ComputeStageMetrics, DecodeStageMetrics, LoadStageMetrics, PrefillStageMetrics, ResultStatus,
-    StageSplitMetrics, StatSummary, VerificationMetrics, WorkflowTiming,
+    ComputeStageMetrics, DecodeStageMetrics, EvalItemVerdict, LoadStageMetrics,
+    PrefillStageMetrics, ResultStatus, StageSplitMetrics, StatSummary, VerificationMetrics,
+    WorkflowTiming,
 };
 pub use progress::{
     BatchLifecycleState, BatchProgressReport, CellProgressStatus, ProgressCell, ProgressInit,
@@ -223,6 +224,7 @@ mod tests {
                 synthetic_runtime("rt-b", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
             ],
             models: Vec::new(),
+            eval_suite: Vec::new(),
             results: vec![
                 synthetic_result("m1", "rt-a", 120.0, 25.0, ResultStatus::Supported),
                 synthetic_result("m1", "rt-b", 40.0, 10.0, ResultStatus::Supported),
@@ -296,6 +298,7 @@ mod tests {
                 synthetic_runtime("rt-a", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
             ],
             models: Vec::new(),
+            eval_suite: Vec::new(),
             results: vec![r1, r2, r3, r4, r5],
         };
         let index = BatchIndex {
@@ -395,6 +398,70 @@ mod tests {
         assert_eq!(metrics.truthfulqa_pct, Some(100.0));
         let cap = metrics.answer_accuracy_pct().expect("capability score");
         assert!((cap - 90.0).abs() < 1e-6);
+        assert_eq!(metrics.items.len(), 6);
+        assert_eq!(metrics.items[0].id, "mmlu_1");
+        assert!(metrics.items[0].passed);
+        assert!(!metrics.items[3].passed);
+        assert_eq!(metrics.items[3].output, "Vector.");
+
+        let mut updated_items = items;
+        updated_items[3].expected_answer = "single_line_min_len_4".to_string();
+        let rescored = rescore_verification(&updated_items, &metrics).expect("rescore");
+        assert_eq!(rescored.eval_items_passed, Some(6));
+        assert_eq!(rescored.ifeval_pct, Some(100.0));
+        assert!(rescored.items[3].passed);
+    }
+
+    #[test]
+    fn runtime_quantization_allow_list_and_output_sanitizer_behave_cleanly() {
+        let mut rt = RuntimeEntry {
+            id: "bitnet-cpp".to_string(),
+            display_name: "BitNet".to_string(),
+            enabled: true,
+            source_kind: SourceKind::Git,
+            repo_url: "https://example.org/bitnet.git".to_string(),
+            branch: "main".to_string(),
+            workflow_dir: "runtimes/bitnet-cpp".to_string(),
+            license: "MIT".to_string(),
+            category: "cpp-ternary".to_string(),
+            compiler_toolchain: "clang".to_string(),
+            compile_flags: Vec::new(),
+            profiles: Vec::new(),
+            companion_repos: Vec::new(),
+            supported_quantizations: vec![
+                "i2_s".to_string(),
+                "TQ1_0".to_string(),
+                "TQ2_0".to_string(),
+                "TL1".to_string(),
+                "TL2".to_string(),
+            ],
+        };
+        assert!(rt.allows_quantization("i2_s"));
+        assert!(rt.allows_quantization("I2_S"));
+        assert!(rt.allows_quantization("TQ2_0"));
+        assert!(rt.allows_quantization("tl1"));
+        assert!(!rt.allows_quantization("Q4_K_M"));
+        assert!(!rt.allows_quantization("Q8_0 (pure)"));
+        assert!(!rt.allows_quantization("F16"));
+
+        rt.supported_quantizations.clear();
+        assert!(rt.allows_quantization("Q4_K_M"));
+
+        let cfg = SanitizerConfig::default();
+        let mut val = serde_json::json!({
+            "items": [{
+                "id": "ifeval_inst_001",
+                "output": "In .local networks, host.local binds 127.0.0.1 under /tmp/scratch",
+                "passed": false
+            }]
+        });
+        sanitize_json_value(&mut val, &cfg);
+        let serialized = val.to_string();
+        assert_zero_machine_leakage(&serialized, &cfg)
+            .expect("sanitized eval output must pass zero leakage");
+        assert!(!serialized.contains("host.local"));
+        assert!(!serialized.contains("127.0.0.1"));
+        assert!(!serialized.contains("/tmp/scratch"));
     }
 
     #[test]
@@ -455,6 +522,7 @@ mod tests {
                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             )],
             models: Vec::new(),
+            eval_suite: Vec::new(),
             results: vec![cur_res],
         };
         let base = BatchReport {
@@ -494,6 +562,7 @@ mod tests {
                 synthetic_runtime("rt-a", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
             ],
             models: Vec::new(),
+            eval_suite: Vec::new(),
             results: vec![r1, r2],
         };
 

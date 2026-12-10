@@ -373,6 +373,7 @@ mod tests {
             hardware_target: HardwareTargetSummary::default(),
             runtimes: vec![sample_runtime("llama-cpp-upstream", "x100-rvv")],
             models: Vec::new(),
+            eval_suite: Vec::new(),
             results: vec![sample_result(
                 "qwen2.5:0.5b",
                 "llama-cpp-upstream",

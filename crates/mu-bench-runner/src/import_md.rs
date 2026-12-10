@@ -195,6 +195,7 @@ pub fn parse_benchmarks_markdown(
                         truthfulqa_pct: Some(c.truthfulqa),
                         eval_items_passed: Some(passed),
                         eval_items_total: Some(25),
+                        items: Vec::new(),
                     }
                 });
                 results.push(RuntimeModelResult {
@@ -270,6 +271,7 @@ pub fn parse_benchmarks_markdown(
         },
         runtimes: historical_runtimes,
         models: catalog.models.clone(),
+        eval_suite: Vec::new(),
         results,
     })
 }

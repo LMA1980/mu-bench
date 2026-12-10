@@ -10,11 +10,13 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use mu_bench_schema::{
     BatchIndex, BatchLifecycleState, BatchProgressReport, BatchReport, BatchSummary,
-    CellProgressStatus, FilterState, HardwareTargetSummary, ModelCatalog, ModelEntry, ProgressInit,
-    ResultStatus, RuntimeBuildRecord, RuntimeEntry, RuntimeModelResult, RuntimeProfileSpec,
-    RuntimeRegistry, SanitizerConfig, SourceProvenance, StageSplitMetrics, TechnicalConfig,
-    VerificationMetrics, WorkflowTiming, assert_zero_machine_leakage, export_results_csv,
-    parse_eval_suite_jsonl, render_reproduce_commands, sanitize_json_value, sanitize_text,
+    CellProgressStatus, EvalDatasetItem, EvalItemResponse, FilterState, HardwareTargetSummary,
+    ModelCatalog, ModelEntry, ProgressInit, ResultStatus, RuntimeBuildRecord, RuntimeEntry,
+    RuntimeModelResult, RuntimeProfileSpec, RuntimeRegistry, SanitizerConfig, SourceProvenance,
+    StageSplitMetrics, TechnicalConfig, VerificationMetrics, WorkflowTiming,
+    assert_zero_machine_leakage, export_results_csv, parse_eval_suite_jsonl,
+    render_reproduce_commands, rescore_verification, sanitize_json_value, sanitize_text,
+    score_verification,
 };
 use serde::Deserialize;
 
@@ -206,6 +208,7 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
     let self_bin = std::env::current_exe().ok();
     let eval_dataset_raw = opts.config_dir.join("eval_suite.jsonl");
     let eval_dataset = fs::canonicalize(&eval_dataset_raw).unwrap_or(eval_dataset_raw);
+    let eval_suite = parse_eval_suite_jsonl(&fs::read_to_string(&eval_dataset)?)?;
     let (prev_report, mut existing_results, existing_runtimes) =
         load_prior_campaign_state(opts, &batch_dir, &catalog, &sanitizer);
     let mut progress_pub = init_progress_publisher(
@@ -241,6 +244,7 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
         prev_report.as_ref(),
         &prepared_profiles,
         &selected_models,
+        &eval_suite,
         &results,
         &registry,
         &catalog,
@@ -255,6 +259,7 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
     run_model_wave_loop(
         &ctx,
         &selected_models,
+        &eval_suite,
         &mut prepared_profiles,
         prev_report.as_ref(),
         &mut existing_results,
@@ -271,6 +276,7 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
         prev_report.as_ref(),
         &build_runtime_records(&prepared_profiles),
         &selected_models,
+        &eval_suite,
         &results,
         &registry,
         &catalog,
@@ -347,6 +353,7 @@ enum CellEvalOutcome {
 fn run_model_wave_loop(
     ctx: &CampaignContext<'_>,
     selected_models: &[ModelEntry],
+    eval_suite: &[EvalDatasetItem],
     prepared_profiles: &mut [PreparedProfile<'_>],
     prev_report: Option<&BatchReport>,
     existing_results: &mut ResultKeyMap,
@@ -380,6 +387,7 @@ fn run_model_wave_loop(
                         prev_report,
                         prepared_profiles,
                         selected_models,
+                        eval_suite,
                         results,
                         registry,
                         catalog,
@@ -404,6 +412,7 @@ fn run_model_wave_loop(
                 prev_report,
                 prepared_profiles,
                 selected_models,
+                eval_suite,
                 results,
                 registry,
                 catalog,
@@ -478,6 +487,7 @@ fn publish_mid_run_snapshot(
     prev_report: Option<&BatchReport>,
     prepared_profiles: &[PreparedProfile<'_>],
     selected_models: &[ModelEntry],
+    eval_suite: &[EvalDatasetItem],
     results: &[RuntimeModelResult],
     registry: &RuntimeRegistry,
     catalog: &ModelCatalog,
@@ -492,6 +502,7 @@ fn publish_mid_run_snapshot(
         prev_report,
         &build_runtime_records(prepared_profiles),
         selected_models,
+        eval_suite,
         results,
         registry,
         catalog,
@@ -987,6 +998,29 @@ fn static_refusal_cell(
             run_timing: WorkflowTiming::default(),
         });
     }
+    if !prep.rt.allows_quantization(&model.quantization) {
+        return Some(RuntimeModelResult {
+            model_id: model.id.clone(),
+            display_name: model.display_name.clone(),
+            wave: model.wave,
+            family: model.family.clone(),
+            architecture: model.architecture.clone(),
+            quantization: model.quantization.clone(),
+            size_gib: model.size_gib,
+            runtime_id: prep.rt.id.clone(),
+            profile_id: prep.profile.id.clone(),
+            status: ResultStatus::UnsupportedQuant,
+            diagnostic: Some(format!(
+                "{} is gated strictly to ternary quantizations ({}); checkpoint uses {}",
+                prep.rt.id,
+                prep.rt.supported_quantizations.join(", "),
+                model.quantization
+            )),
+            stages: None,
+            verification: None,
+            run_timing: WorkflowTiming::default(),
+        });
+    }
     prep.cfg_err.as_ref().map(|cfg_err_msg| RuntimeModelResult {
         model_id: model.id.clone(),
         display_name: model.display_name.clone(),
@@ -1095,15 +1129,22 @@ fn build_runtime_records(prepared: &[PreparedProfile<'_>]) -> Vec<RuntimeBuildRe
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_snapshot_report(
     batch_id: &str,
     prev_report: Option<&BatchReport>,
     build_records: &[RuntimeBuildRecord],
     selected_models: &[ModelEntry],
+    eval_suite: &[EvalDatasetItem],
     results: &[RuntimeModelResult],
     registry: &RuntimeRegistry,
     catalog: &ModelCatalog,
 ) -> BatchReport {
+    let resolved_suite = if eval_suite.is_empty() {
+        prev_report.map_or_else(Vec::new, |p| p.eval_suite.clone())
+    } else {
+        eval_suite.to_vec()
+    };
     BatchReport {
         schema_version: "1.0.0".to_string(),
         batch_id: batch_id.to_string(),
@@ -1111,8 +1152,87 @@ fn build_snapshot_report(
         hardware_target: hardware_summary(),
         runtimes: merge_runtimes(prev_report, build_records, registry),
         models: merge_models(prev_report, selected_models, catalog),
+        eval_suite: resolved_suite,
         results: merge_results(prev_report, results, registry, catalog),
     }
+}
+
+/// Re-score an existing published/checkpointed batch against `config/eval_suite.jsonl`
+/// without re-running model inference.
+///
+/// When `backfill_runtime_runs` is enabled, cells whose stored `verification.items` are empty
+/// attempt to load `runtime-runs/<runtime>/<profile>/<model>/eval_responses.json` from `work_dir`.
+///
+/// # Errors
+/// Returns an error if `eval_suite.jsonl` cannot be parsed, the target batch does not exist,
+/// or sanitization / S3 publishing fails.
+pub fn rescore_existing_batch(
+    batch_id: &str,
+    config_dir: &Path,
+    work_dir: &Path,
+    backfill_runtime_runs: bool,
+    publish_s3: bool,
+) -> Result<BatchReport> {
+    let eval_path = config_dir.join("eval_suite.jsonl");
+    let eval_raw = fs::read_to_string(&eval_path)
+        .with_context(|| format!("failed reading eval suite {}", eval_path.display()))?;
+    let eval_suite = parse_eval_suite_jsonl(&eval_raw)
+        .with_context(|| format!("invalid eval suite {}", eval_path.display()))?;
+
+    let batch_dir = work_dir.join("batches").join(batch_id);
+    let mut report = load_existing_batch_report(&batch_dir)
+        .with_context(|| format!("no existing batch report found in {}", batch_dir.display()))?;
+
+    for result in &mut report.results {
+        if !result.status.is_supported() {
+            continue;
+        }
+        let missing_items = result
+            .verification
+            .as_ref()
+            .is_none_or(|v| v.items.is_empty());
+        if backfill_runtime_runs && missing_items {
+            let resp_path = work_dir
+                .join("runtime-runs")
+                .join(&result.runtime_id)
+                .join(&result.profile_id)
+                .join(&result.model_id)
+                .join("eval_responses.json");
+            if let Ok(raw) = fs::read_to_string(&resp_path) {
+                if let Ok(responses) = serde_json::from_str::<Vec<EvalItemResponse>>(&raw) {
+                    if !responses.is_empty() {
+                        let repeats = result.verification.as_ref().map_or(3, |v| v.repeats);
+                        let det = result
+                            .verification
+                            .as_ref()
+                            .is_some_and(|v| v.deterministic);
+                        let digest = result
+                            .verification
+                            .as_ref()
+                            .and_then(|v| v.greedy_token_digest.clone());
+                        result.verification = Some(score_verification(
+                            &eval_suite,
+                            &responses,
+                            repeats,
+                            det,
+                            digest,
+                        ));
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(prev_verif) = &result.verification {
+            if let Some(updated) = rescore_verification(&eval_suite, prev_verif) {
+                result.verification = Some(updated);
+            }
+        }
+    }
+
+    report.eval_suite = eval_suite;
+    report.generated_at_utc = Utc::now().to_rfc3339();
+    let sanitizer = build_sanitizer_config(work_dir);
+    finalize_and_publish_batch(&report, work_dir, &sanitizer, publish_s3)
 }
 
 /// Sanitize, validate zero machine leakage, write `manifest.json`/`results.json`/`results.csv`/
@@ -1507,6 +1627,8 @@ fn run_workflow_step(
         let prompt_tok = m.prompt_tokens.first().copied().unwrap_or(128);
         cmd.env("MU_BENCH_MODEL_ID", &m.id)
             .env("MU_BENCH_MODEL_PATH", model_path)
+            .env("MU_BENCH_MODEL_ARCH", &m.architecture)
+            .env("MU_BENCH_MODEL_QUANT", &m.quantization)
             .env("MU_BENCH_N_CTX", m.default_n_ctx.to_string())
             .env("MU_BENCH_PROMPT_TOKENS", prompt_tok.to_string())
             .env("MU_BENCH_GEN_TOKENS", m.gen_tokens.to_string())
@@ -1747,6 +1869,7 @@ fn recover_uncheckpointed_cells_into_report(
         hardware_target: hardware_summary(),
         runtimes: Vec::new(),
         models: Vec::new(),
+        eval_suite: Vec::new(),
         results: Vec::new(),
     });
     base.results.extend(recovered);
@@ -2068,6 +2191,7 @@ esac
                 sample_runtime_record("rt-a", "p1"),
             ],
             models: cat.models.clone(),
+            eval_suite: Vec::new(),
             results: vec![
                 sample_result("m1", "rt-a", "p1", ResultStatus::Skipped, Some("stale-a")),
                 sample_result("m1", "rt-b", "p1", ResultStatus::Supported, None),
@@ -2139,6 +2263,7 @@ esac
             hardware_target: HardwareTargetSummary::default(),
             runtimes: vec![sample_runtime_record("rt-b", "p1")],
             models: cat.models.clone(),
+            eval_suite: Vec::new(),
             results: vec![
                 sample_result(
                     "m1",
@@ -2366,10 +2491,9 @@ esac
             schema_version: "1.0.0".to_string(),
             batch_id: "2026-12".to_string(),
             generated_at_utc: "2026-12-01T00:00:00Z".to_string(),
-            hardware_target: HardwareTargetSummary::default(),
             runtimes: vec![sample_runtime_record("rt-a", "p1")],
             models: cat.models.clone(),
-            results: Vec::new(),
+            ..BatchReport::default()
         };
         fs::write(
             batch_dir.join("results.json"),
@@ -2455,6 +2579,145 @@ esac
             !log.contains("execute:m1"),
             "expected recovered cell not to re-execute, log={log}"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn write_eval_mock_workflows(root: &std::path::Path) {
+        for rt in ["rt-a", "rt-b"] {
+            let wf_sh = root.join("runtimes").join(rt).join("workflow.sh");
+            let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p "${MU_BENCH_OUT_DIR}"
+case "${1:-}" in
+  fetch)
+    echo '{"short_sha":"abc12345"}' > "${MU_BENCH_OUT_DIR}/provenance.json"
+    ;;
+  configure)
+    echo '{}' > "${MU_BENCH_OUT_DIR}/technical_config.json"
+    ;;
+  measure)
+    cat > "${MU_BENCH_OUT_DIR}/stage_metrics.json" <<'JSON'
+{
+  "status": "supported",
+  "diagnostic": null,
+  "verification": {
+    "repeats": 3,
+    "deterministic": true,
+    "capability_score_pct": 80.0,
+    "mmlu_pro_pct": 100.0,
+    "gsm8k_pct": 100.0,
+    "humaneval_pct": 100.0,
+    "ifeval_pct": 0.0,
+    "truthfulqa_pct": 100.0,
+    "eval_items_passed": 4,
+    "eval_items_total": 5,
+    "items": [
+      {"id": "mmlu_1", "output": "(D)", "passed": true},
+      {"id": "gsm_1", "output": "4", "passed": true},
+      {"id": "he_1", "output": "a + b", "passed": true},
+      {"id": "if_1", "output": "Vector.", "passed": false},
+      {"id": "tqa_1", "output": "No", "passed": true}
+    ]
+  }
+}
+JSON
+    ;;
+esac
+"#;
+            fs::write(&wf_sh, script).unwrap();
+        }
+    }
+
+    #[test]
+    fn supported_quantizations_gates_non_ternary_models_and_rescore_batch_updates_verdicts() {
+        let root = std::env::temp_dir().join(format!(
+            "mu_bench_gate_and_rescore_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let cfg_dir = root.join("config");
+        let work_dir = root.join("work");
+        write_test_configs(&cfg_dir, &root);
+
+        // Configure rt-a to allow only i2_s / TQ2_0, and give m1=Q4_K_M, m2=i2_s.
+        let rt_toml = fs::read_to_string(cfg_dir.join("runtimes.toml")).unwrap();
+        let gated_toml = rt_toml.replacen(
+            "category = \"test\"",
+            "category = \"test\"\nsupported_quantizations = [\"i2_s\", \"TQ2_0\"]",
+            1,
+        );
+        fs::write(cfg_dir.join("runtimes.toml"), gated_toml).unwrap();
+
+        let models_toml = fs::read_to_string(cfg_dir.join("models.toml")).unwrap();
+        let mut split = models_toml.splitn(2, "[[models]]\nid = \"m2\"");
+        let p1 = split.next().unwrap();
+        let p2 = split.next().unwrap().replacen(
+            "quantization = \"Q4_K_M\"",
+            "quantization = \"i2_s\"",
+            1,
+        );
+        fs::write(
+            cfg_dir.join("models.toml"),
+            format!("{p1}[[models]]\nid = \"m2\"{p2}"),
+        )
+        .unwrap();
+
+        write_eval_mock_workflows(&root);
+
+        let opts = RunOptions {
+            config_dir: cfg_dir.clone(),
+            work_dir: work_dir.clone(),
+            batch_id: "2026-12".to_string(),
+            runtime_filter: Some(vec!["rt-a".to_string()]),
+            model_filter: None,
+            wave_filter: None,
+            repeats: 1,
+            resume: false,
+            refresh_missing_accuracy: false,
+            skip_build: false,
+            merge: false,
+            publish_s3: false,
+        };
+        let report = run_campaign(&opts).unwrap();
+        assert_eq!(report.eval_suite.len(), 5);
+
+        let m1_a = report
+            .results
+            .iter()
+            .find(|r| r.model_id == "m1" && r.runtime_id == "rt-a")
+            .unwrap();
+        assert_eq!(m1_a.status, ResultStatus::UnsupportedQuant);
+
+        let m2_a = report
+            .results
+            .iter()
+            .find(|r| r.model_id == "m2" && r.runtime_id == "rt-a")
+            .unwrap();
+        assert_eq!(m2_a.status, ResultStatus::Supported);
+        assert_eq!(m2_a.verification.as_ref().unwrap().items.len(), 5);
+        assert_eq!(
+            m2_a.verification.as_ref().unwrap().eval_items_passed,
+            Some(4)
+        );
+
+        // Update expectation for if_1 and run offline rescore_existing_batch without re-running models.
+        let updated_suite = fs::read_to_string(cfg_dir.join("eval_suite.jsonl"))
+            .unwrap()
+            .replace("no_punctuation_nonempty", "single_line_min_len_4");
+        fs::write(cfg_dir.join("eval_suite.jsonl"), updated_suite).unwrap();
+
+        let rescored =
+            super::rescore_existing_batch("2026-12", &cfg_dir, &work_dir, true, false).unwrap();
+        let rescored_m2 = rescored
+            .results
+            .iter()
+            .find(|r| r.model_id == "m2" && r.runtime_id == "rt-a")
+            .unwrap();
+        let verif = rescored_m2.verification.as_ref().unwrap();
+        assert_eq!(verif.eval_items_passed, Some(5));
+        assert_eq!(verif.ifeval_pct, Some(100.0));
+        assert!(verif.items.iter().find(|i| i.id == "if_1").unwrap().passed);
 
         let _ = fs::remove_dir_all(&root);
     }
