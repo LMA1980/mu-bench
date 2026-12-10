@@ -188,8 +188,8 @@ branch = "main"
 workflow_dir = "runtimes/ik-llama-cpp"
 license = "MIT"
 category = "cpp-rvv"
-compiler_toolchain = "gcc-17 / rva23"
-compile_flags = ["-DGGML_RVV=ON", "-DBUILD_SHARED_LIBS=OFF", "-DGGML_NATIVE=OFF"]
+compiler_toolchain = "clang-24 / rva23"
+compile_flags = ["-DCMAKE_C_FLAGS=-march=rva23u64", "-DCMAKE_CXX_FLAGS=-march=rva23u64", "-DBUILD_SHARED_LIBS=OFF", "-DGGML_NATIVE=OFF", "-DGGML_OPENMP=OFF"]
 
 [[runtimes.profiles]]
 id = "x100-rvv"
