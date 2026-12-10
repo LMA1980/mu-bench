@@ -230,17 +230,20 @@ fn redact_path_prefixes(input: &str) -> String {
 fn redact_internal_domains(input: &str) -> String {
     let mut out = input.to_string();
     for suffix in INTERNAL_DOMAIN_SUFFIXES {
-        loop {
+        let mut search_from = 0_usize;
+        while search_from < out.len() {
             let lower = out.to_ascii_lowercase();
-            let Some(pos) = lower.find(suffix) else {
+            let Some(rel) = lower[search_from..].find(suffix) else {
                 break;
             };
+            let pos = search_from + rel;
             let after = pos + suffix.len();
             if pos == 0
                 || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric()
                 || (after < lower.len() && lower.as_bytes()[after].is_ascii_alphanumeric())
             {
-                break;
+                search_from = after;
+                continue;
             }
             let mut start = pos;
             while start > 0 {
@@ -252,6 +255,7 @@ fn redact_internal_domains(input: &str) -> String {
                 }
             }
             out.replace_range(start..after, "<INTERNAL_HOST>");
+            search_from = start + "<INTERNAL_HOST>".len();
         }
     }
     out

@@ -84,6 +84,30 @@ pub struct RuntimeEntry {
     /// Optional companion repositories tracked alongside the primary repo.
     #[serde(default)]
     pub companion_repos: Vec<CompanionRepoSpec>,
+    /// Optional allow-list of quantization identifiers supported by this runtime (case-insensitive).
+    /// When empty, all model quantizations are attempted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_quantizations: Vec<String>,
+}
+
+impl RuntimeEntry {
+    /// Return `true` when `model_quant` is permitted by [`Self::supported_quantizations`].
+    #[must_use]
+    pub fn allows_quantization(&self, model_quant: &str) -> bool {
+        if self.supported_quantizations.is_empty() {
+            return true;
+        }
+        let norm_model = normalize_quant_token(model_quant);
+        self.supported_quantizations
+            .iter()
+            .any(|allowed| normalize_quant_token(allowed) == norm_model)
+    }
+}
+
+fn normalize_quant_token(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let head = trimmed.split([' ', '(']).next().unwrap_or(trimmed).trim();
+    head.to_ascii_lowercase()
 }
 
 /// Root configuration document loaded from `config/runtimes.toml`.

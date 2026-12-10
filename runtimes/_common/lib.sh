@@ -387,6 +387,7 @@ def pin_prefix():
 responses = []
 det = False
 digest = ""
+child_env = {**os.environ, "LLAMA_ARG_REASONING": "off", "LLAMA_ARG_THINK_BUDGET": "0"}
 
 if os.path.isfile(srv_bin) and os.access(srv_bin, os.X_OK):
     s = socket.socket()
@@ -395,7 +396,7 @@ if os.path.isfile(srv_bin) and os.access(srv_bin, os.X_OK):
     s.close()
     cmd = pin_prefix() + [srv_bin, "-m", model_file, "--host", "127.0.0.1", "--port", str(port), "-t", str(threads), "-c", "512"]
     log_fh = (out_p / "llama_server_eval.log").open("w", encoding="utf-8")
-    proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True)
+    proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, env=child_env, start_new_session=True)
     base = f"http://127.0.0.1:{port}"
     try:
         ready = False
@@ -417,12 +418,21 @@ if os.path.isfile(srv_bin) and os.access(srv_bin, os.X_OK):
                     "temperature": 0.0,
                     "seed": 42,
                     "max_tokens": 48,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    "reasoning_budget": 0,
                 }).encode("utf-8")
                 try:
                     req = urllib.request.Request(f"{base}/v1/chat/completions", data=chat_payload, headers={"Content-Type": "application/json"}, method="POST")
                     with urllib.request.urlopen(req, timeout=180) as r:
                         body = json.loads(r.read().decode("utf-8"))
-                    return str(body["choices"][0]["message"].get("content") or "")
+                    msg = body["choices"][0]["message"]
+                    content = str(msg.get("content") or "").strip()
+                    reasoning = str(msg.get("reasoning_content") or "").strip()
+                    if content:
+                        return content
+                    if reasoning:
+                        return f"<think>{reasoning}</think>"
+                    return ""
                 except Exception:
                     comp_payload = json.dumps({
                         "prompt": prompt_text,
@@ -472,16 +482,21 @@ if not responses and os.path.isfile(cli_bin) and os.access(cli_bin, os.X_OK):
         if remaining <= 0 or unsupported_no_cnv:
             return ""
         per_prompt_timeout = min(90, max(5, int(remaining)))
-        cmd = pin_prefix() + [
+        cli_args = [
             cli_bin, "-m", model_file, "-t", str(threads), "-c", "512", "-n", "48",
-            "--temp", "0", "--seed", "42", "-no-cnv", "--simple-io", "--log-disable", "-p", prompt_text,
+            "--temp", "0", "--seed", "42", "-no-cnv", "--simple-io",
         ]
+        if os.path.basename(cli_bin) == "llama-completion":
+            cli_args.append("--no-display-prompt")
+        cli_args.extend(["-p", prompt_text])
+        cmd = pin_prefix() + cli_args
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            env=child_env,
             start_new_session=True,
         )
         try:
@@ -501,6 +516,8 @@ if not responses and os.path.isfile(cli_bin) and os.access(cli_bin, os.X_OK):
         txt = stdout.strip()
         if txt.startswith(prompt_text):
             txt = txt[len(prompt_text):].strip()
+        if txt.endswith("[end of text]"):
+            txt = txt[:-len("[end of text]")].strip()
         return txt
 
     for it in items:

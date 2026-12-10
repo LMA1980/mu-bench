@@ -103,8 +103,8 @@ g_tok = int(sys.argv[6])
 repeats = int(sys.argv[7])
 verif_p = pathlib.Path(sys.argv[8])
 
-if raw.get("status") == "skipped":
-    out_p.write_text(json.dumps({"status": "skipped", "diagnostic": raw.get("diagnostic")}), encoding="utf-8")
+if raw.get("status") in ("skipped", "unsupported_quant", "unsupported_arch"):
+    out_p.write_text(json.dumps({"status": raw.get("status"), "diagnostic": raw.get("diagnostic")}), encoding="utf-8")
     sys.exit(0)
 
 rc = int(raw.get("exit_code", 1))

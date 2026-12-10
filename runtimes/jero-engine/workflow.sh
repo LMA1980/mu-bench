@@ -61,7 +61,7 @@ PY
     REPEATS="$(( ${MU_BENCH_REPEATS:-3} < 3 ? 3 : ${MU_BENCH_REPEATS:-3} ))"
 
     set +e
-    rm -f "${OUT_DIR}/jero_eval.json" "${OUT_DIR}/jero_eval_stderr.log"
+    rm -f "${OUT_DIR}/jero_eval.json" "${OUT_DIR}/jero_eval_stderr.log" "${OUT_DIR}/eval_responses.json" "${OUT_DIR}/verification.json" "${OUT_DIR}/jero_serve_eval.log"
     mu_run_with_rss "${OUT_DIR}/time_v.log" \
       "${STAGE_DIR}/bin/jero-diag" \
       --model "${MODEL_FILE}" \
@@ -73,16 +73,105 @@ PY
       "${FLAGS[@]}" > "${OUT_DIR}/jero_diag_stdout.json" 2> "${OUT_DIR}/jero_diag_stderr.log"
     RC=$?
     if [[ "${RC}" -eq 0 && -n "${MU_BENCH_EVAL_DATASET:-}" && -f "${MU_BENCH_EVAL_DATASET}" ]]; then
-      mu_run_with_rss "${OUT_DIR}/eval_time_v.log" \
-        "${STAGE_DIR}/bin/jero-diag" \
-        --model "${MODEL_FILE}" \
-        --eval-suite all \
-        --eval-dataset "${MU_BENCH_EVAL_DATASET}" \
-        --n-ctx 512 \
-        --max-tokens 48 \
-        --export-eval "${OUT_DIR}/jero_eval.json" \
-        --json \
-        "${FLAGS[@]}" > /dev/null 2> "${OUT_DIR}/jero_eval_stderr.log" || true
+      if [[ -n "${MU_BENCH_AI_PIN:-}" && -x "${MU_BENCH_AI_PIN}" ]]; then
+        python3 - "${MODEL_FILE}" "${STAGE_DIR}/bin/jero-diag" "${MU_BENCH_EVAL_DATASET}" "${OUT_DIR}" "${FLAGS[@]}" <<'PY' || true
+import json, os, pathlib, signal, socket, subprocess, sys, time, urllib.request
+
+model_file, diag_bin, ds_path, out_dir = sys.argv[1:5]
+extra_flags = sys.argv[5:]
+out_p = pathlib.Path(out_dir)
+items = [json.loads(ln) for ln in pathlib.Path(ds_path).read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+if not items:
+    sys.exit(0)
+
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+port = s.getsockname()[1]
+s.close()
+
+cmd = [diag_bin, "--model", model_file, "--serve-openai", f"127.0.0.1:{port}", "--n-ctx", "512", "--max-tokens", "48"] + extra_flags
+log_fh = (out_p / "jero_serve_eval.log").open("w", encoding="utf-8")
+proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True)
+base = f"http://127.0.0.1:{port}"
+responses = []
+try:
+    ready = False
+    for _ in range(240):
+        if proc.poll() is not None:
+            break
+        try:
+            with urllib.request.urlopen(f"{base}/v1/health", timeout=2) as r:
+                if r.status == 200:
+                    ready = True
+                    break
+        except Exception:
+            time.sleep(0.25)
+    if ready:
+        for it in items:
+            out_txt = ""
+            chat_payload = json.dumps({
+                "model": "local",
+                "messages": [{"role": "user", "content": it["prompt"]}],
+                "temperature": 0.0,
+                "max_tokens": 48,
+            }).encode("utf-8")
+            try:
+                req = urllib.request.Request(f"{base}/v1/chat/completions", data=chat_payload, headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=180) as r:
+                    body = json.loads(r.read().decode("utf-8"))
+                out_txt = str(body["choices"][0]["message"].get("content") or "")
+            except Exception:
+                try:
+                    comp_payload = json.dumps({
+                        "prompt": it["prompt"],
+                        "temperature": 0.0,
+                        "max_tokens": 48,
+                    }).encode("utf-8")
+                    req = urllib.request.Request(f"{base}/v1/completions", data=comp_payload, headers={"Content-Type": "application/json"}, method="POST")
+                    with urllib.request.urlopen(req, timeout=180) as r:
+                        body = json.loads(r.read().decode("utf-8"))
+                    out_txt = str(body["choices"][0].get("text") or "")
+                except Exception:
+                    out_txt = ""
+            responses.append({"id": it["id"], "output": out_txt})
+finally:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        pass
+    log_fh.close()
+
+if responses:
+    (out_p / "eval_responses.json").write_text(json.dumps(responses, indent=2), encoding="utf-8")
+PY
+        if [[ -s "${OUT_DIR}/eval_responses.json" ]]; then
+          DET="$(python3 -c "import json,pathlib; d=json.loads(pathlib.Path('${OUT_DIR}/jero_diag_stdout.json').read_text()); print('true' if d.get('determinism_verified') else 'false')" 2>/dev/null || echo 'false')"
+          DIGEST="$(python3 -c "import json,pathlib; d=json.loads(pathlib.Path('${OUT_DIR}/jero_diag_stdout.json').read_text()); print(d.get('token_digest') or '')" 2>/dev/null || echo '')"
+          "${MU_BENCH_AI_PIN}" score-eval \
+            --dataset "${MU_BENCH_EVAL_DATASET}" \
+            --responses "${OUT_DIR}/eval_responses.json" \
+            --repeats "${REPEATS}" \
+            --deterministic "${DET}" \
+            --digest "${DIGEST}" \
+            --out "${OUT_DIR}/verification.json" || true
+        fi
+      fi
+      if [[ ! -s "${OUT_DIR}/verification.json" ]]; then
+        mu_run_with_rss "${OUT_DIR}/eval_time_v.log" \
+          "${STAGE_DIR}/bin/jero-diag" \
+          --model "${MODEL_FILE}" \
+          --eval-suite all \
+          --eval-dataset "${MU_BENCH_EVAL_DATASET}" \
+          --n-ctx 512 \
+          --max-tokens 48 \
+          --export-eval "${OUT_DIR}/jero_eval.json" \
+          --json \
+          "${FLAGS[@]}" > /dev/null 2> "${OUT_DIR}/jero_eval_stderr.log" || true
+      fi
     fi
     set -e
     python3 - "${RC}" "${OUT_DIR}/jero_diag_stdout.json" "${OUT_DIR}/jero_diag_stderr.log" "${OUT_DIR}/time_v.log" "${OUT_DIR}/raw_exec.json" <<'PY'
@@ -108,7 +197,7 @@ out_p.write_text(json.dumps({"exit_code": rc, "peak_rss_mib": rss_kb / 1024.0, "
 PY
     ;;
   measure)
-    python3 - "${OUT_DIR}/raw_exec.json" "${OUT_DIR}/stage_metrics.json" "${MU_BENCH_SIZE_GIB:-0}" "${MU_BENCH_ACTIVE_PARAMS_B:-0}" "${MU_BENCH_PROMPT_TOKENS:-128}" "${MU_BENCH_GEN_TOKENS:-64}" "${MU_BENCH_REPEATS:-3}" "${OUT_DIR}/jero_eval.json" <<'PY'
+    python3 - "${OUT_DIR}/raw_exec.json" "${OUT_DIR}/stage_metrics.json" "${MU_BENCH_SIZE_GIB:-0}" "${MU_BENCH_ACTIVE_PARAMS_B:-0}" "${MU_BENCH_PROMPT_TOKENS:-128}" "${MU_BENCH_GEN_TOKENS:-64}" "${MU_BENCH_REPEATS:-3}" "${OUT_DIR}/jero_eval.json" "${OUT_DIR}/verification.json" <<'PY'
 import json, pathlib, sys
 raw = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 out_p = pathlib.Path(sys.argv[2])
@@ -118,6 +207,7 @@ p_tok = int(sys.argv[5])
 g_tok = int(sys.argv[6])
 repeats = int(sys.argv[7])
 eval_p = pathlib.Path(sys.argv[8])
+verif_p = pathlib.Path(sys.argv[9])
 
 if raw.get("status") == "skipped":
     out_p.write_text(json.dumps({"status": "skipped", "diagnostic": raw.get("diagnostic")}), encoding="utf-8")
@@ -173,41 +263,45 @@ def stat(m, s=0.0, metric_obj=None):
         return {"mean": m, "stddev": s, "min": mn, "max": mx, "p50": med, "p95": mx, "samples": n_samples}
     return {"mean": m, "stddev": s, "min": max(0.0, m - s), "max": m + s, "p50": m, "p95": m + s, "samples": n_samples}
 
-pillar_pcts = {}
-eval_passed = None
-eval_total = None
-cap_score = None
-if eval_p.is_file():
+verif = None
+if verif_p.is_file():
     try:
-        ev = json.loads(eval_p.read_text(encoding="utf-8"))
-        cats = ev.get("categories") or []
-        passed_sum = 0
-        total_sum = 0
-        for c in cats:
-            suite = str(c.get("suite", "")).strip()
-            tot = int(c.get("items_evaluated") or 0)
-            pas = int(c.get("items_passed") or 0)
-            if suite and tot > 0:
-                pillar_pcts[suite] = (pas / tot) * 100.0
-                passed_sum += pas
-                total_sum += tot
-        if pillar_pcts:
-            cap_score = sum(pillar_pcts.values()) / len(pillar_pcts)
-            eval_passed = passed_sum
-            eval_total = total_sum
+        cand = json.loads(verif_p.read_text(encoding="utf-8"))
+        if isinstance(cand, dict):
+            cand["repeats"] = n_samples
+            cand["deterministic"] = det
+            if digest is not None:
+                cand["greedy_token_digest"] = digest
+            verif = cand
     except Exception:
-        pass
+        verif = None
 
-doc = {
-    "status": "supported",
-    "diagnostic": None,
-    "stages": {
-        "load": {"load_ms": stat(load_ms), "repack_ms": None, "weights_mib": size_gib * 1024.0, "peak_rss_mib": rss_mib},
-        "prefill": {"prompt_tokens": p_actual, "ttft_ms": stat(ttft_mean, ttft_std, ttft_s), "prefill_ms": stat(pref_ms), "prefill_tok_per_s": stat(pref_mean, pref_std, pref_s)},
-        "compute": {"forward_ms_per_token": tpot, "effective_mem_bw_gbps": bw, "estimated_gops": gops, "encode_latency_ms": None, "items_per_s": None},
-        "decode": {"generated_tokens": g_actual, "decode_ms": stat(dec_ms), "tpot_ms": stat(tpot), "decode_tok_per_s": stat(dec_mean, dec_std, dec_s)},
-    },
-    "verification": {
+if verif is None:
+    pillar_pcts = {}
+    eval_passed = None
+    eval_total = None
+    cap_score = None
+    if eval_p.is_file():
+        try:
+            ev = json.loads(eval_p.read_text(encoding="utf-8"))
+            cats = ev.get("categories") or []
+            passed_sum = 0
+            total_sum = 0
+            for c in cats:
+                suite = str(c.get("suite", "")).strip()
+                tot = int(c.get("items_evaluated") or 0)
+                pas = int(c.get("items_passed") or 0)
+                if suite and tot > 0:
+                    pillar_pcts[suite] = (pas / tot) * 100.0
+                    passed_sum += pas
+                    total_sum += tot
+            if pillar_pcts:
+                cap_score = sum(pillar_pcts.values()) / len(pillar_pcts)
+                eval_passed = passed_sum
+                eval_total = total_sum
+        except Exception:
+            pass
+    verif = {
         "repeats": n_samples,
         "deterministic": det,
         "greedy_token_digest": digest,
@@ -219,7 +313,18 @@ doc = {
         "truthfulqa_pct": pillar_pcts.get("truthfulqa"),
         "eval_items_passed": eval_passed,
         "eval_items_total": eval_total,
+    }
+
+doc = {
+    "status": "supported",
+    "diagnostic": None,
+    "stages": {
+        "load": {"load_ms": stat(load_ms), "repack_ms": None, "weights_mib": size_gib * 1024.0, "peak_rss_mib": rss_mib},
+        "prefill": {"prompt_tokens": p_actual, "ttft_ms": stat(ttft_mean, ttft_std, ttft_s), "prefill_ms": stat(pref_ms), "prefill_tok_per_s": stat(pref_mean, pref_std, pref_s)},
+        "compute": {"forward_ms_per_token": tpot, "effective_mem_bw_gbps": bw, "estimated_gops": gops, "encode_latency_ms": None, "items_per_s": None},
+        "decode": {"generated_tokens": g_actual, "decode_ms": stat(dec_ms), "tpot_ms": stat(tpot), "decode_tok_per_s": stat(dec_mean, dec_std, dec_s)},
     },
+    "verification": verif,
 }
 out_p.write_text(json.dumps(doc, indent=2), encoding="utf-8")
 PY
