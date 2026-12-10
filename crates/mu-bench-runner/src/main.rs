@@ -311,7 +311,7 @@ mod tests {
             .join("config");
         let (reg, cat) = orchestrator::validate_config(&config_dir).expect("validate configs");
         assert_eq!(reg.runtimes.len(), 8);
-        assert_eq!(cat.models.len(), 57);
+        assert_eq!(cat.models.len(), 79);
     }
 
     #[test]
