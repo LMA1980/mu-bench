@@ -120,6 +120,7 @@ def _patch_iqk_cpu_ops(text: str, rel_path: str) -> str:
         f"{SENTINEL}\n"
         "#ifndef IQK_IMPLEMENT\n"
         '#include "ggml-impl.h"\n'
+        "#define GGML_COMMON_DECL_C\n"
         "#define GGML_COMMON_IMPL_C\n"
         '#include "ggml-common.h"\n'
         "#endif"

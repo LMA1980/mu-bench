@@ -190,6 +190,9 @@ fn ik_llama_riscv64_patcher_is_idempotent_and_records_provenance() {
     assert!(ggml_c.contains("ggml_vec_simd_sigmoid_f32"));
     assert!(ggml_c.contains("ggml_vec_sigmoid_mul_f32"));
 
+    let iqk_cpu = fs::read_to_string(src_dir.join("ggml/src/iqk/iqk_cpu_ops.cpp")).unwrap();
+    assert!(iqk_cpu.contains("#define GGML_COMMON_DECL_C"));
+
     let iqk_q = fs::read_to_string(src_dir.join("ggml/src/iqk/iqk_quantize.cpp")).unwrap();
     assert_eq!(iqk_q.matches("#elif defined(__AVX2__)").count(), 2);
 
