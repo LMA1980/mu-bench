@@ -338,4 +338,71 @@ mod tests {
             && r.status.is_supported()));
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn candle_workflow_enforces_bounded_timeout_and_emits_diagnostic() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let wf_path = repo_root.join("runtimes/candle/workflow.sh");
+        let wf_src = fs::read_to_string(&wf_path).unwrap();
+        assert!(wf_src.contains("mu_run_pinned_with_rss"));
+        assert!(!wf_src.contains("mu_run_pinned \""));
+
+        let tmp =
+            std::env::temp_dir().join(format!("mu_bench_candle_timeout_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let stage_bin = tmp.join("stage/bin");
+        let out_dir = tmp.join("out");
+        let src_dir = tmp.join("src");
+        let build_dir = tmp.join("build");
+        fs::create_dir_all(&stage_bin).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&build_dir).unwrap();
+
+        let model_path = tmp.join("dummy.gguf");
+        fs::write(&model_path, b"GGUF").unwrap();
+
+        let mock_bin = stage_bin.join("candle-k3-bench");
+        fs::write(&mock_bin, "#!/usr/bin/env bash\nsleep 5\n").unwrap();
+        let mut perms = fs::metadata(&mock_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_bin, perms).unwrap();
+
+        for cmd in ["execute", "measure"] {
+            let status = Command::new("bash")
+                .arg(&wf_path)
+                .arg(cmd)
+                .env("MU_BENCH_SRC_DIR", &src_dir)
+                .env("MU_BENCH_BUILD_DIR", &build_dir)
+                .env("MU_BENCH_STAGE_DIR", tmp.join("stage"))
+                .env("MU_BENCH_WORK_DIR", &tmp)
+                .env("MU_BENCH_OUT_DIR", &out_dir)
+                .env("MU_BENCH_MODEL_PATH", &model_path)
+                .env("MU_BENCH_EXEC_TIMEOUT_SECS", "1")
+                .env("MU_BENCH_AI_PIN", "")
+                .status()
+                .expect("run candle workflow.sh");
+            assert!(status.success(), "candle workflow {cmd} failed: {status}");
+        }
+
+        let metrics_raw = fs::read_to_string(out_dir.join("stage_metrics.json")).unwrap();
+        let metrics: serde_json::Value = serde_json::from_str(&metrics_raw).unwrap();
+        assert_eq!(metrics["status"], "runtime_error");
+        let diag = metrics["diagnostic"].as_str().unwrap_or("");
+        assert!(
+            diag.contains("timed out after 1s"),
+            "unexpected diagnostic: {diag}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

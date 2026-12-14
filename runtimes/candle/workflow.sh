@@ -45,29 +45,60 @@ case "${CMD}" in
       echo '{"status":"skipped","diagnostic":"checkpoint file not staged"}' > "${OUT_DIR}/raw_exec.json"
       exit 0
     fi
-    rm -f "${OUT_DIR}/eval_responses.json" "${OUT_DIR}/verification.json"
+    rm -f "${OUT_DIR}/eval_responses.json" "${OUT_DIR}/verification.json" "${OUT_DIR}/time_v.log" "${OUT_DIR}/raw_exec.json"
     EVAL_ARGS=()
     if [[ -n "${MU_BENCH_EVAL_DATASET:-}" && -f "${MU_BENCH_EVAL_DATASET}" ]]; then
       EVAL_ARGS+=(--eval-dataset "${MU_BENCH_EVAL_DATASET}" --eval-out "${OUT_DIR}/eval_responses.json")
     fi
     set +e
-    mu_run_pinned "${STAGE_DIR}/bin/candle-k3-bench" \
+    mu_run_pinned_with_rss "${OUT_DIR}/time_v.log" "${STAGE_DIR}/bin/candle-k3-bench" \
       --model "${MODEL_FILE}" \
       --prompt-tokens "${MU_BENCH_PROMPT_TOKENS:-128}" \
       --gen-tokens "${MU_BENCH_GEN_TOKENS:-64}" \
       --repeats "${MU_BENCH_REPEATS:-3}" \
       --threads "${MU_BENCH_THREADS:-8}" \
-      "${EVAL_ARGS[@]}" > "${OUT_DIR}/raw_exec.json" 2> "${OUT_DIR}/candle_stderr.log"
+      ${EVAL_ARGS[@]+"${EVAL_ARGS[@]}"} > "${OUT_DIR}/raw_exec.json" 2> "${OUT_DIR}/candle_stderr.log"
     RC=$?
     set -e
-    if [[ ! -s "${OUT_DIR}/raw_exec.json" ]]; then
-      python3 - "${RC}" "${OUT_DIR}/candle_stderr.log" "${OUT_DIR}/raw_exec.json" <<'PY'
-import json, pathlib, sys
+    python3 - "${RC}" "${OUT_DIR}/candle_stderr.log" "${OUT_DIR}/time_v.log" "${OUT_DIR}/raw_exec.json" <<'PY'
+import json, pathlib, re, sys
 rc = int(sys.argv[1])
-err = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace").strip()[-320:]
-pathlib.Path(sys.argv[3]).write_text(json.dumps({"supported": False, "status": "runtime_error", "diagnostic": err or f"exit code {rc}"}), encoding="utf-8")
+stderr_p = pathlib.Path(sys.argv[2])
+time_p = pathlib.Path(sys.argv[3])
+out_p = pathlib.Path(sys.argv[4])
+
+err = stderr_p.read_text(encoding="utf-8", errors="replace").strip()[-320:] if stderr_p.is_file() else ""
+rss_mib = 0.0
+if time_p.is_file():
+    m = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", time_p.read_text(encoding="utf-8", errors="replace"))
+    if m:
+        rss_mib = int(m.group(1)) / 1024.0
+
+payload = None
+if out_p.is_file():
+    raw_txt = out_p.read_text(encoding="utf-8", errors="replace").strip()
+    if raw_txt:
+        try:
+            payload = json.loads(raw_txt)
+        except Exception:
+            payload = None
+
+if not isinstance(payload, dict) or "supported" not in payload or (rc != 0 and payload.get("supported") is not False):
+    lower = err.lower()
+    if rc in (137, 247) or "memlock" in lower or "out of memory" in lower or "memory allocation" in lower:
+        st = "memlock_exceeded"
+        diag = err or f"process killed by memory ceiling (exit code {rc})"
+    else:
+        st = "runtime_error"
+        diag = err or f"exit code {rc}"
+    out_p.write_text(
+        json.dumps({"supported": False, "status": st, "diagnostic": diag[:320], "peak_rss_mib": rss_mib}),
+        encoding="utf-8",
+    )
+elif float(payload.get("peak_rss_mib") or 0.0) <= 0.0 and rss_mib > 0.0:
+    payload["peak_rss_mib"] = rss_mib
+    out_p.write_text(json.dumps(payload), encoding="utf-8")
 PY
-    fi
     if [[ -s "${OUT_DIR}/eval_responses.json" && -n "${MU_BENCH_EVAL_DATASET:-}" && -f "${MU_BENCH_EVAL_DATASET}" && -n "${MU_BENCH_AI_PIN:-}" && -x "${MU_BENCH_AI_PIN}" ]]; then
       DET="$(python3 -c "import json; print('true' if json.load(open('${OUT_DIR}/raw_exec.json')).get('deterministic') else 'false')")"
       DIGEST="$(python3 -c "import json; print(json.load(open('${OUT_DIR}/raw_exec.json')).get('greedy_token_digest') or '')")"
