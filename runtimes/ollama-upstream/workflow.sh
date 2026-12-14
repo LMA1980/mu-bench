@@ -187,7 +187,7 @@ try:
             [ollama_bin, "create", temp_tag, "-f", str(modelfile_path)],
             capture_output=True,
             text=True,
-            timeout=300,
+            timeout=900,
         )
         if res.returncode != 0:
             err = strip_ansi((res.stderr or res.stdout or "").strip())[:320]
@@ -283,7 +283,7 @@ finally:
             pass
     if temp_tag:
         try:
-            subprocess.run([ollama_bin, "rm", temp_tag], capture_output=True, timeout=30)
+            subprocess.run([ollama_bin, "rm", temp_tag], capture_output=True, timeout=120)
         except Exception:
             pass
     if modelfile_path and modelfile_path.exists():
