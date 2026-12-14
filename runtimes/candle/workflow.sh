@@ -50,8 +50,12 @@ case "${CMD}" in
     if [[ -n "${MU_BENCH_EVAL_DATASET:-}" && -f "${MU_BENCH_EVAL_DATASET}" ]]; then
       EVAL_ARGS+=(--eval-dataset "${MU_BENCH_EVAL_DATASET}" --eval-out "${OUT_DIR}/eval_responses.json")
     fi
+    CANDLE_CMD=("${STAGE_DIR}/bin/candle-k3-bench")
+    if [[ -n "${MU_BENCH_CANDLE_WRAPPER:-}" ]]; then
+      CANDLE_CMD=("${MU_BENCH_CANDLE_WRAPPER}" "${STAGE_DIR}/bin/candle-k3-bench")
+    fi
     set +e
-    mu_run_pinned_with_rss "${OUT_DIR}/time_v.log" "${STAGE_DIR}/bin/candle-k3-bench" \
+    mu_run_pinned_with_rss "${OUT_DIR}/time_v.log" "${CANDLE_CMD[@]}" \
       --model "${MODEL_FILE}" \
       --prompt-tokens "${MU_BENCH_PROMPT_TOKENS:-128}" \
       --gen-tokens "${MU_BENCH_GEN_TOKENS:-64}" \

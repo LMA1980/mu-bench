@@ -388,6 +388,7 @@ mod tests {
                 .env("MU_BENCH_OUT_DIR", &out_dir)
                 .env("MU_BENCH_MODEL_PATH", &model_path)
                 .env("MU_BENCH_EXEC_TIMEOUT_SECS", "1")
+                .env("MU_BENCH_CANDLE_WRAPPER", "bash")
                 .env("MU_BENCH_AI_PIN", "")
                 .status()
                 .expect("run candle workflow.sh");
