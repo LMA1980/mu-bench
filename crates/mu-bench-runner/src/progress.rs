@@ -389,7 +389,7 @@ mod tests {
         let prog = sync_batch_progress("2026-12", &config_dir, &tmp, false, false, true).unwrap();
         assert_eq!(prog.state, BatchLifecycleState::Finished);
         assert!(prog.columns.len() >= 8);
-        assert_eq!(prog.rows.len(), 57);
+        assert_eq!(prog.rows.len(), 79);
         assert_eq!(prog.finished_cells, 1);
 
         // Simulate active live campaign: Running + recent timestamp must be preserved.

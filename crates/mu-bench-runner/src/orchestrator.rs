@@ -664,11 +664,14 @@ fn prepare_single_runtime<'a>(
                 .is_some_and(|rec| rec.status == ResultStatus::Supported)
         });
     let staged_ready = (ctx.opts.skip_build || same_batch_built) && has_staged_binary(&stage_dir);
-    let prev_timing = rt
+    let prev_rec = rt
         .profiles
         .first()
-        .and_then(|p| ctx.existing_runtimes.get(&(rt.id.clone(), p.id.clone())))
-        .map(|r| &r.timing);
+        .and_then(|p| ctx.existing_runtimes.get(&(rt.id.clone(), p.id.clone())));
+    let prev_timing = prev_rec.map(|r| &r.timing);
+    let prior_build_failed = ctx.opts.skip_build
+        && !has_staged_binary(&stage_dir)
+        && prev_rec.is_some_and(|rec| rec.status == ResultStatus::BuildFailed);
     let paths = (
         src_dir.as_path(),
         build_dir.as_path(),
@@ -676,51 +679,36 @@ fn prepare_single_runtime<'a>(
         out_dir.as_path(),
     );
 
-    let (fetch_ms, fetch_res) = run_runtime_build_step(
-        ctx,
-        rt,
-        &wf_sh,
-        "fetch",
-        staged_ready,
-        prev_timing.map_or(0, |t| t.fetch_duration_ms),
-        paths,
-        progress_pub,
-    );
-    let provenance = load_runtime_provenance(ctx, rt, &out_dir)?;
-    let (build_ms, build_res) = if fetch_res.is_ok() {
-        run_runtime_build_step(
+    let (fetch_ms, build_ms, install_ms, provenance, build_err) = if prior_build_failed {
+        let rec = prev_rec.expect("checked above");
+        let prov = if rec.provenance.short_sha.is_empty() {
+            load_runtime_provenance(ctx, rt, &out_dir)?
+        } else {
+            rec.provenance.clone()
+        };
+        let err_msg = rec
+            .build_log_excerpt
+            .clone()
+            .unwrap_or_else(|| "skipped build after prior build_failed".to_string());
+        (
+            rec.timing.fetch_duration_ms,
+            rec.timing.build_duration_ms,
+            rec.timing.install_duration_ms,
+            prov,
+            Some(err_msg),
+        )
+    } else {
+        execute_runtime_build_pipeline(
             ctx,
             rt,
             &wf_sh,
-            "build",
             staged_ready,
-            prev_timing.map_or(0, |t| t.build_duration_ms),
+            prev_timing,
             paths,
+            &out_dir,
             progress_pub,
-        )
-    } else {
-        (0, Ok(()))
+        )?
     };
-    let (install_ms, install_res) = if fetch_res.is_ok() && build_res.is_ok() {
-        run_runtime_build_step(
-            ctx,
-            rt,
-            &wf_sh,
-            "install",
-            staged_ready,
-            prev_timing.map_or(0, |t| t.install_duration_ms),
-            paths,
-            progress_pub,
-        )
-    } else {
-        (0, Ok(()))
-    };
-
-    let build_err = fetch_res
-        .err()
-        .or_else(|| build_res.err())
-        .or_else(|| install_res.err())
-        .map(|e| sanitize_text(&e.to_string(), ctx.sanitizer));
 
     for profile in &rt.profiles {
         prepared.push(prepare_runtime_profile(
@@ -737,6 +725,65 @@ fn prepare_single_runtime<'a>(
         )?);
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_runtime_build_pipeline(
+    ctx: &CampaignContext<'_>,
+    rt: &RuntimeEntry,
+    wf_sh: &Path,
+    staged_ready: bool,
+    prev_timing: Option<&WorkflowTiming>,
+    paths: (&Path, &Path, &Path, &Path),
+    out_dir: &Path,
+    progress_pub: &mut ProgressPublisher,
+) -> Result<(u64, u64, u64, SourceProvenance, Option<String>)> {
+    let (fetch_ms, fetch_res) = run_runtime_build_step(
+        ctx,
+        rt,
+        wf_sh,
+        "fetch",
+        staged_ready,
+        prev_timing.map_or(0, |t| t.fetch_duration_ms),
+        paths,
+        progress_pub,
+    );
+    let provenance = load_runtime_provenance(ctx, rt, out_dir)?;
+    let (build_ms, build_res) = if fetch_res.is_ok() {
+        run_runtime_build_step(
+            ctx,
+            rt,
+            wf_sh,
+            "build",
+            staged_ready,
+            prev_timing.map_or(0, |t| t.build_duration_ms),
+            paths,
+            progress_pub,
+        )
+    } else {
+        (0, Ok(()))
+    };
+    let (install_ms, install_res) = if fetch_res.is_ok() && build_res.is_ok() {
+        run_runtime_build_step(
+            ctx,
+            rt,
+            wf_sh,
+            "install",
+            staged_ready,
+            prev_timing.map_or(0, |t| t.install_duration_ms),
+            paths,
+            progress_pub,
+        )
+    } else {
+        (0, Ok(()))
+    };
+
+    let build_err = fetch_res
+        .err()
+        .or_else(|| build_res.err())
+        .or_else(|| install_res.err())
+        .map(|e| sanitize_text(&e.to_string(), ctx.sanitizer));
+    Ok((fetch_ms, build_ms, install_ms, provenance, build_err))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2454,6 +2501,99 @@ esac
         assert!(
             !log.contains("execute:m1"),
             "expected recovered cell not to re-execute, log={log}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skip_build_preserves_prior_build_failed_provenance_without_fetching() {
+        let root = std::env::temp_dir().join(format!(
+            "mu_bench_skip_build_failed_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let cfg_dir = root.join("config");
+        let work_dir = root.join("work");
+        write_test_configs(&cfg_dir, &root);
+
+        let (_, cat) = validate_config(&cfg_dir).unwrap();
+        let batch_dir = work_dir.join("batches").join("2026-12");
+        fs::create_dir_all(&batch_dir).unwrap();
+
+        let mut failed_rt = sample_runtime_record("rt-b", "p1");
+        failed_rt.status = ResultStatus::BuildFailed;
+        failed_rt.provenance.short_sha = "acb18b1d".to_string();
+        failed_rt.build_log_excerpt = Some("prior compile error".to_string());
+
+        let existing = BatchReport {
+            schema_version: "1.0.0".to_string(),
+            batch_id: "2026-12".to_string(),
+            generated_at_utc: "2026-12-01T00:00:00Z".to_string(),
+            hardware_target: HardwareTargetSummary::default(),
+            runtimes: vec![sample_runtime_record("rt-a", "p1"), failed_rt],
+            models: cat.models,
+            results: vec![sample_result(
+                "m1",
+                "rt-b",
+                "p1",
+                ResultStatus::BuildFailed,
+                Some("prior compile error"),
+            )],
+        };
+        fs::write(
+            batch_dir.join("results.json"),
+            serde_json::to_string_pretty(&existing).unwrap(),
+        )
+        .unwrap();
+
+        let log_path = work_dir.join("rt_b_calls.log");
+        let wf_sh = root.join("runtimes/rt-b/workflow.sh");
+        let script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p "${{MU_BENCH_OUT_DIR}}"
+echo "${{1:-}}" >> "{}"
+case "${{1:-}}" in
+  fetch) echo '{{"short_sha":"mutated99"}}' > "${{MU_BENCH_OUT_DIR}}/provenance.json" ;;
+esac
+"#,
+            log_path.display()
+        );
+        fs::write(&wf_sh, script).unwrap();
+
+        let opts = RunOptions {
+            config_dir: cfg_dir,
+            work_dir: work_dir.clone(),
+            batch_id: "2026-12".to_string(),
+            runtime_filter: Some(vec!["rt-b".to_string()]),
+            model_filter: Some(vec!["m2".to_string()]),
+            wave_filter: None,
+            repeats: 1,
+            resume: false,
+            refresh_missing_accuracy: false,
+            skip_build: true,
+            merge: true,
+            publish_s3: false,
+        };
+        let merged = run_campaign(&opts).unwrap();
+        let rt_b = merged
+            .runtimes
+            .iter()
+            .find(|r| r.runtime_id == "rt-b")
+            .unwrap();
+        assert_eq!(rt_b.status, ResultStatus::BuildFailed);
+        assert_eq!(rt_b.provenance.short_sha, "acb18b1d");
+        let m2_b = merged
+            .results
+            .iter()
+            .find(|r| r.runtime_id == "rt-b" && r.model_id == "m2")
+            .unwrap();
+        assert_eq!(m2_b.status, ResultStatus::BuildFailed);
+        assert_eq!(m2_b.diagnostic.as_deref(), Some("prior compile error"));
+        assert!(
+            !log_path.exists(),
+            "expected --skip-build not to invoke workflow.sh fetch for prior BuildFailed runtime"
         );
 
         let _ = fs::remove_dir_all(&root);
