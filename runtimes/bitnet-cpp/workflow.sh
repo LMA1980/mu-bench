@@ -62,6 +62,24 @@ case "${CMD}" in
       "${MU_BENCH_RUNTIME_FLAGS_JSON:-[]}"
     ;;
   execute)
+    MODEL_QUANT="${MU_BENCH_MODEL_QUANT:-}"
+    if [[ -n "${MODEL_QUANT}" ]]; then
+      NORM_QUANT="$(printf '%s' "${MODEL_QUANT}" | awk -F'[ (]' '{print tolower($1)}')"
+      case "${NORM_QUANT}" in
+        i2_s|tq1_0|tq2_0|tl1|tl2) ;;
+        *)
+          python3 - "${MODEL_QUANT}" "${OUT_DIR}/raw_exec.json" <<'PY'
+import json, pathlib, sys
+q, out_p = sys.argv[1], pathlib.Path(sys.argv[2])
+out_p.write_text(json.dumps({
+    "status": "unsupported_quant",
+    "diagnostic": f"bitnet-cpp is gated strictly to ternary quantizations (i2_s, TQ1_0, TQ2_0, TL1, TL2); checkpoint uses {q}",
+}), encoding="utf-8")
+PY
+          exit 0
+          ;;
+      esac
+    fi
     exec "${SCRIPT_DIR}/../llama-cpp-upstream/workflow.sh" execute
     ;;
   measure)

@@ -12,16 +12,18 @@ mod tests {
     use mu_bench_schema::{
         BatchComparison, BatchIndex, BatchLifecycleState, BatchProgressReport, BatchReport,
         BatchSummary, CellProgressStatus, ComparisonTransition, ComputeStageMetrics,
-        DecodeStageMetrics, FilterState, HardwareTargetSummary, LoadStageMetrics,
-        ModelRegressionDelta, PrefillStageMetrics, ProgressCell, ProgressModelRow, ResultStatus,
-        RuntimeBuildRecord, RuntimeColumnProgress, RuntimeModelResult, SourceProvenance,
-        StageSplitMetrics, StatSummary, TechnicalConfig, VerificationMetrics, WorkflowTiming,
+        DecodeStageMetrics, EvalDatasetItem, EvalItemVerdict, FilterState, HardwareTargetSummary,
+        LoadStageMetrics, ModelRegressionDelta, PrefillStageMetrics, ProgressCell,
+        ProgressModelRow, ResultStatus, RuntimeBuildRecord, RuntimeColumnProgress,
+        RuntimeModelResult, SourceProvenance, StageSplitMetrics, StatSummary, TechnicalConfig,
+        VerificationMetrics, WorkflowTiming,
     };
 
     use crate::view_model::{
-        PortalTab, ProgressRowFilter, bar_pct, compute_batch_overview, compute_runtime_kpis,
-        filter_comparison, filter_progress_matrix, format_duration_ms, format_pillar_summary,
-        progress_badge, should_refresh_results, status_badge, summarize_active_execution,
+        PortalTab, ProgressRowFilter, bar_pct, build_challenge_issue_url, compute_batch_overview,
+        compute_runtime_kpis, filter_comparison, filter_progress_matrix, format_duration_ms,
+        format_pillar_summary, has_eval_outputs, progress_badge, resolve_eval_review_rows,
+        should_refresh_results, status_badge, summarize_active_execution,
     };
 
     fn sample_runtime_and_result() -> (RuntimeBuildRecord, RuntimeModelResult) {
@@ -93,6 +95,7 @@ mod tests {
                 truthfulqa_pct: Some(80.0),
                 eval_items_passed: Some(5),
                 eval_items_total: Some(10),
+                items: Vec::new(),
             }),
             run_timing: WorkflowTiming::default(),
         };
@@ -109,6 +112,7 @@ mod tests {
             hardware_target: HardwareTargetSummary::default(),
             runtimes: vec![rt],
             models: Vec::new(),
+            eval_suite: Vec::new(),
             results: vec![res.clone()],
         };
         let index = BatchIndex {
@@ -157,6 +161,7 @@ mod tests {
             truthfulqa_pct: Some(80.0),
             eval_items_passed: Some(5),
             eval_items_total: Some(10),
+            items: Vec::new(),
         };
         let (compact, tip) = format_pillar_summary(&verif).unwrap();
         assert_eq!(compact, "R:20 M:40 C:60 I:50 T:80%");
@@ -389,6 +394,7 @@ mod tests {
             hardware_target: HardwareTargetSummary::default(),
             runtimes: vec![rt],
             models,
+            eval_suite: Vec::new(),
             results: vec![res_ok, res_err],
         };
         let mut filter = FilterState::default();
@@ -412,5 +418,68 @@ mod tests {
         let active = summarize_active_execution(&progress).expect("active summary");
         assert!(active.contains("execute qwen3:0.6b"));
         assert!(active.contains("Runtime B (A100)"));
+    }
+
+    #[test]
+    fn eval_review_rows_and_challenge_url_work_under_miri() {
+        let (rt, mut res) = sample_runtime_and_result();
+        assert!(!has_eval_outputs(&res));
+
+        res.verification.as_mut().unwrap().items = vec![
+            EvalItemVerdict {
+                id: "mmlu_pro_stem_001".to_string(),
+                output: "Option (D)".to_string(),
+                passed: true,
+            },
+            EvalItemVerdict {
+                id: "ifeval_inst_001".to_string(),
+                output: "Vector.".to_string(),
+                passed: false,
+            },
+        ];
+        assert!(has_eval_outputs(&res));
+
+        // 1) Fallback to embedded default_eval_suite when report.eval_suite is empty.
+        let report_fallback = BatchReport {
+            schema_version: "1.0.0".to_string(),
+            batch_id: "2026-12".to_string(),
+            generated_at_utc: "2026-12-09T00:00:00Z".to_string(),
+            hardware_target: HardwareTargetSummary::default(),
+            runtimes: vec![rt.clone()],
+            models: Vec::new(),
+            eval_suite: Vec::new(),
+            results: vec![res.clone()],
+        };
+        let rows_fb = resolve_eval_review_rows(&report_fallback, &res);
+        assert_eq!(rows_fb.len(), 2);
+        assert_eq!(rows_fb[0].prompt, "RVV 8-reg group? (A)m1 (D)m8");
+        assert!(rows_fb[0].passed);
+        assert_eq!(rows_fb[1].expected_answer, "no_punctuation_nonempty");
+        assert_eq!(rows_fb[1].output, "Vector.");
+        assert!(!rows_fb[1].passed);
+
+        // 2) Explicit batch eval_suite takes precedence over embedded defaults.
+        let report_explicit = BatchReport {
+            eval_suite: vec![EvalDatasetItem {
+                id: "ifeval_inst_001".to_string(),
+                suite: "ifeval".to_string(),
+                category: "Instruction Following".to_string(),
+                prompt: "Custom prompt?".to_string(),
+                expected_answer: "custom_rule".to_string(),
+                scoring_method: "verifiable_constraint".to_string(),
+                source_license: "Apache-2.0".to_string(),
+                contamination_status: "verified_clean".to_string(),
+            }],
+            ..report_fallback
+        };
+        let rows_exp = resolve_eval_review_rows(&report_explicit, &res);
+        assert_eq!(rows_exp[1].prompt, "Custom prompt?");
+        assert_eq!(rows_exp[1].expected_answer, "custom_rule");
+
+        let url = build_challenge_issue_url("2026-12", &res, &rows_exp[1]);
+        assert!(url.starts_with("https://github.com/LMA1980/mu-bench/issues/new?"));
+        assert!(url.contains("ifeval_inst_001"));
+        assert!(url.contains("rescore-batch"));
+        assert!(url.contains("Vector."));
     }
 }

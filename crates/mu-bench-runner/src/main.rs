@@ -113,6 +113,19 @@ enum Commands {
         #[arg(long)]
         full_catalog: bool,
     },
+    /// Re-score stored evaluation outputs in an existing batch against `config/eval_suite.jsonl`.
+    RescoreBatch {
+        #[arg(long)]
+        batch_id: String,
+        #[arg(long, default_value = "config")]
+        config_dir: PathBuf,
+        #[arg(long, default_value = "/var/lib/mu-bench")]
+        work_dir: PathBuf,
+        #[arg(long)]
+        backfill_runtime_runs: bool,
+        #[arg(long)]
+        publish_s3: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -201,7 +214,43 @@ fn main() -> Result<()> {
             force_finished,
             full_catalog,
         ),
+        Commands::RescoreBatch {
+            batch_id,
+            config_dir,
+            work_dir,
+            backfill_runtime_runs,
+            publish_s3,
+        } => run_rescore_batch(
+            &batch_id,
+            &config_dir,
+            &work_dir,
+            backfill_runtime_runs,
+            publish_s3,
+        ),
     }
+}
+
+fn run_rescore_batch(
+    batch_id: &str,
+    config_dir: &std::path::Path,
+    work_dir: &std::path::Path,
+    backfill_runtime_runs: bool,
+    publish_s3: bool,
+) -> Result<()> {
+    let report = orchestrator::rescore_existing_batch(
+        batch_id,
+        config_dir,
+        work_dir,
+        backfill_runtime_runs,
+        publish_s3,
+    )?;
+    println!(
+        "Re-scored batch {}: {} cells ({} eval items).",
+        report.batch_id,
+        report.results.len(),
+        report.eval_suite.len()
+    );
+    Ok(())
 }
 
 fn run_score_eval(

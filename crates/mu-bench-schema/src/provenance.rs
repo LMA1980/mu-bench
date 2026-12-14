@@ -150,7 +150,7 @@ pub struct HardwareTargetSummary {
 }
 
 /// Complete sanitized monthly batch report persisted as `results.json`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct BatchReport {
     /// Schema version string (`1.0.0`).
     pub schema_version: String,
@@ -164,6 +164,9 @@ pub struct BatchReport {
     pub runtimes: Vec<RuntimeBuildRecord>,
     /// Evaluated model catalog snapshot.
     pub models: Vec<ModelEntry>,
+    /// Canonical 5-pillar evaluation items (`prompt`, `expected_answer`, `scoring_method`) evaluated in this batch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub eval_suite: Vec<crate::eval::EvalDatasetItem>,
     /// Benchmark result matrix entries.
     pub results: Vec<RuntimeModelResult>,
 }

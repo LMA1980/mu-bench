@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::error::SchemaError;
-use crate::metrics::VerificationMetrics;
+use crate::metrics::{EvalItemVerdict, VerificationMetrics};
 
 /// Canonical 5-pillar evaluation suite identifiers.
 pub const PILLAR_SUITES: [&str; 5] = ["mmlu_pro", "gsm8k", "humaneval", "ifeval", "truthfulqa"];
@@ -41,6 +41,12 @@ pub struct EvalItemResponse {
     pub id: String,
     /// Raw generated text emitted by the runtime.
     pub output: String,
+}
+
+/// Return the embedded canonical 5-pillar evaluation suite from `config/eval_suite.jsonl`.
+#[must_use]
+pub fn default_eval_suite() -> Vec<EvalDatasetItem> {
+    parse_eval_suite_jsonl(include_str!("../../../config/eval_suite.jsonl")).unwrap_or_default()
 }
 
 /// Parse and validate a JSONL 5-pillar evaluation dataset.
@@ -183,6 +189,11 @@ pub fn score_verification(
     let mut per_suite: BTreeMap<&str, (u32, u32)> = BTreeMap::new();
     let mut total_passed: u32 = 0;
     let mut total_items: u32 = 0;
+    let mut verdicts = if responses.is_empty() {
+        Vec::new()
+    } else {
+        Vec::with_capacity(items.len())
+    };
 
     for item in items {
         total_items = total_items.saturating_add(1);
@@ -196,6 +207,13 @@ pub fn score_verification(
             entry.0 = entry.0.saturating_add(1);
         }
         entry.1 = entry.1.saturating_add(1);
+        if !responses.is_empty() {
+            verdicts.push(EvalItemVerdict {
+                id: item.id.clone(),
+                output: output.to_string(),
+                passed: ok,
+            });
+        }
     }
 
     let pct_for = |suite: &str| -> Option<f64> {
@@ -245,7 +263,37 @@ pub fn score_verification(
         truthfulqa_pct,
         eval_items_passed: Some(total_passed),
         eval_items_total: Some(total_items),
+        items: verdicts,
     }
+}
+
+/// Re-score stored [`EvalItemVerdict`] outputs against an updated evaluation suite.
+///
+/// Returns `None` when `prev.items` or `eval_suite` is empty so legacy records without captured
+/// per-item outputs remain untouched.
+#[must_use]
+pub fn rescore_verification(
+    eval_suite: &[EvalDatasetItem],
+    prev: &VerificationMetrics,
+) -> Option<VerificationMetrics> {
+    if prev.items.is_empty() || eval_suite.is_empty() {
+        return None;
+    }
+    let responses: Vec<EvalItemResponse> = prev
+        .items
+        .iter()
+        .map(|item| EvalItemResponse {
+            id: item.id.clone(),
+            output: item.output.clone(),
+        })
+        .collect();
+    Some(score_verification(
+        eval_suite,
+        &responses,
+        prev.repeats,
+        prev.deterministic,
+        prev.greedy_token_digest.clone(),
+    ))
 }
 
 fn matches_option_choice(output: &str, expected_letter: &str) -> bool {

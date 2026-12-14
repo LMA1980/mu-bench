@@ -15,10 +15,10 @@ use wasm_bindgen::prelude::Closure;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::view_model::{
-    PortalTab, ProgressRowFilter, bar_pct, compute_batch_overview, compute_runtime_kpis,
-    filter_comparison, filter_progress_matrix, format_duration_ms, format_pillar_summary,
-    progress_badge, should_refresh_results, status_badge, summarize_active_execution,
-    transition_badge,
+    PortalTab, ProgressRowFilter, bar_pct, build_challenge_issue_url, compute_batch_overview,
+    compute_runtime_kpis, filter_comparison, filter_progress_matrix, format_duration_ms,
+    format_pillar_summary, has_eval_outputs, progress_badge, resolve_eval_review_rows,
+    should_refresh_results, status_badge, summarize_active_execution, transition_badge,
 };
 
 type IntervalEntry = (i32, Closure<dyn FnMut()>);
@@ -121,6 +121,7 @@ async fn fetch_batch_report_and_progress(
                     hardware_target: HardwareTargetSummary::default(),
                     runtimes: Vec::new(),
                     models: Vec::new(),
+                    eval_suite: Vec::new(),
                     results: Vec::new(),
                 };
                 Ok((placeholder, prog, false))
@@ -214,8 +215,12 @@ fn render_overview_strip(rows: &[RuntimeModelResult]) -> AnyView {
     .into_any()
 }
 
-fn render_accuracy_cell(verification: Option<&VerificationMetrics>) -> AnyView {
-    let Some(v) = verification else {
+fn render_accuracy_cell(
+    result: &RuntimeModelResult,
+    expanded_evals: ReadSignal<BTreeSet<(String, String, String)>>,
+    set_expanded_evals: WriteSignal<BTreeSet<(String, String, String)>>,
+) -> AnyView {
+    let Some(v) = result.verification.as_ref() else {
         return view! { <span class="cell-sub">"—"</span> }.into_any();
     };
     let det_note = if v.deterministic {
@@ -223,10 +228,12 @@ fn render_accuracy_cell(verification: Option<&VerificationMetrics>) -> AnyView {
     } else {
         format!("⚠ non-det ({}×)", v.repeats)
     };
+    let review_btn = render_review_toggle_button(result, expanded_evals, set_expanded_evals);
     let Some(acc) = v.answer_accuracy_pct() else {
         return view! {
             <div class="cell-sub">"—"</div>
             <div class="cell-sub">{det_note}</div>
+            {review_btn}
         }
         .into_any();
     };
@@ -241,6 +248,140 @@ fn render_accuracy_cell(verification: Option<&VerificationMetrics>) -> AnyView {
         <div class="bar-track"><div class="bar-fill accuracy" style=format!("width: {pct_w:.1}%")></div></div>
         {pillar_line.map(|(compact, tip)| view! { <div class="cell-sub" title=tip>{compact}</div> })}
         <div class="cell-sub">{det_note}</div>
+        {review_btn}
+    }
+    .into_any()
+}
+
+fn cell_review_key(result: &RuntimeModelResult) -> (String, String, String) {
+    (
+        result.model_id.clone(),
+        result.runtime_id.clone(),
+        result.profile_id.clone(),
+    )
+}
+
+fn render_review_toggle_button(
+    result: &RuntimeModelResult,
+    expanded_evals: ReadSignal<BTreeSet<(String, String, String)>>,
+    set_expanded_evals: WriteSignal<BTreeSet<(String, String, String)>>,
+) -> Option<AnyView> {
+    if !has_eval_outputs(result) {
+        return None;
+    }
+    let count = result.verification.as_ref().map_or(0, |v| v.items.len());
+    let key = cell_review_key(result);
+    let key_label = key.clone();
+    Some(
+        view! {
+            <button
+                class="btn-review-toggle"
+                on:click=move |_| {
+                    let k = key.clone();
+                    set_expanded_evals.update(|set| {
+                        if !set.remove(&k) {
+                            set.insert(k);
+                        }
+                    });
+                }
+            >
+                {move || if expanded_evals.get().contains(&key_label) {
+                    "Hide Outputs".to_string()
+                } else {
+                    format!("Review Outputs ({count})")
+                }}
+            </button>
+        }
+        .into_any(),
+    )
+}
+
+fn render_eval_review_drawer(
+    report: &BatchReport,
+    result: &RuntimeModelResult,
+    colspan: usize,
+) -> AnyView {
+    let rows = resolve_eval_review_rows(report, result);
+    let summary = result
+        .verification
+        .as_ref()
+        .and_then(|v| match (v.eval_items_passed, v.eval_items_total) {
+            (Some(p), Some(t)) if t > 0 => Some(format!("{p}/{t} passed")),
+            _ => None,
+        })
+        .unwrap_or_else(|| format!("{} items", rows.len()));
+    let batch_id = report.batch_id.clone();
+
+    let item_rows = rows
+        .into_iter()
+        .map(|row| {
+            let (v_lbl, v_cls) = if row.passed {
+                ("PASS", "ok")
+            } else {
+                ("FAIL", "err")
+            };
+            let challenge_url = build_challenge_issue_url(&batch_id, result, &row);
+            let is_empty_out = row.output.trim().is_empty();
+            view! {
+                <tr>
+                    <td><span class=format!("status-pill {v_cls}")>{v_lbl}</span></td>
+                    <td>
+                        <div class="cell-main"><code>{row.id}</code></div>
+                        <div class="cell-sub">{format!("{} · {}", row.category, row.scoring_method)}</div>
+                    </td>
+                    <td><pre class="eval-output-box">{row.prompt}</pre></td>
+                    <td><pre class="eval-output-box">{row.expected_answer}</pre></td>
+                    <td>
+                        {if is_empty_out {
+                            view! { <span class="empty-output-tag">"(empty output)"</span> }.into_any()
+                        } else {
+                            view! { <pre class="eval-output-box">{row.output}</pre> }.into_any()
+                        }}
+                    </td>
+                    <td>
+                        <a
+                            class="challenge-link"
+                            href=challenge_url
+                            target="_blank"
+                            rel="noopener"
+                        >
+                            "Challenge Verdict ↗"
+                        </a>
+                    </td>
+                </tr>
+            }
+        })
+        .collect_view();
+
+    view! {
+        <tr class="eval-drawer-row">
+            <td colspan=colspan>
+                <div class="eval-drawer">
+                    <div class="eval-drawer-head">
+                        <div>
+                            <strong>{format!("{} · {} ({})", result.display_name, result.runtime_id, result.profile_id)}</strong>
+                            <span class="cell-sub">{format!(" — {summary}")}</span>
+                        </div>
+                        <span class="cell-sub">"Captured prompt/output records can be challenged via GitHub and re-scored offline."</span>
+                    </div>
+                    <div class="table-wrap">
+                        <table class="eval-subtable">
+                            <thead>
+                                <tr>
+                                    <th>"Verdict"</th>
+                                    <th>"Item / Pillar"</th>
+                                    <th>"Prompt"</th>
+                                    <th>"Expected"</th>
+                                    <th>"Captured Output"</th>
+                                    <th>"Challenge"</th>
+                                </tr>
+                            </thead>
+                            <tbody>{item_rows}</tbody>
+                        </table>
+                    </div>
+                </div>
+            </td>
+        </tr>
     }
     .into_any()
 }
@@ -299,10 +440,13 @@ fn extract_stage_display(
 }
 
 fn render_stages_row(
+    report: &BatchReport,
     r: &RuntimeModelResult,
     prev_model_id: Option<&str>,
     max_prefill: f64,
     max_decode: f64,
+    expanded_evals: ReadSignal<BTreeSet<(String, String, String)>>,
+    set_expanded_evals: WriteSignal<BTreeSet<(String, String, String)>>,
 ) -> AnyView {
     let is_new_model_group = prev_model_id.is_some_and(|prev| prev != r.model_id);
     let row_class = if is_new_model_group {
@@ -334,7 +478,11 @@ fn render_stages_row(
             "—".to_string()
         };
     let diag_txt = r.diagnostic.clone().unwrap_or_default();
-    let acc_cell = render_accuracy_cell(r.verification.as_ref());
+    let acc_cell = render_accuracy_cell(r, expanded_evals, set_expanded_evals);
+    let key = cell_review_key(r);
+    let can_expand = has_eval_outputs(r);
+    let report_for_drawer = report.clone();
+    let result_for_drawer = r.clone();
     view! {
         <tr class=row_class>
             <td>
@@ -370,14 +518,24 @@ fn render_stages_row(
             </td>
             <td>{timing_txt}</td>
         </tr>
+        {move || {
+            if can_expand && expanded_evals.get().contains(&key) {
+                Some(render_eval_review_drawer(&report_for_drawer, &result_for_drawer, 9))
+            } else {
+                None
+            }
+        }}
     }
     .into_any()
 }
 
 fn render_stages_tab(
+    report: &BatchReport,
     filtered_rows: &[RuntimeModelResult],
     max_prefill: f64,
     max_decode: f64,
+    expanded_evals: ReadSignal<BTreeSet<(String, String, String)>>,
+    set_expanded_evals: WriteSignal<BTreeSet<(String, String, String)>>,
 ) -> AnyView {
     let rows_view = filtered_rows
         .iter()
@@ -386,7 +544,15 @@ fn render_stages_tab(
             let prev = idx
                 .checked_sub(1)
                 .map(|p| filtered_rows[p].model_id.as_str());
-            render_stages_row(r, prev, max_prefill, max_decode)
+            render_stages_row(
+                report,
+                r,
+                prev,
+                max_prefill,
+                max_decode,
+                expanded_evals,
+                set_expanded_evals,
+            )
         })
         .collect_view();
 
@@ -413,70 +579,107 @@ fn render_stages_tab(
     .into_any()
 }
 
-fn render_accuracy_tab(filtered_rows: &[RuntimeModelResult]) -> AnyView {
+fn render_accuracy_row(
+    report: &BatchReport,
+    row: &RuntimeModelResult,
+    is_new_model_group: bool,
+    expanded_evals: ReadSignal<BTreeSet<(String, String, String)>>,
+    set_expanded_evals: WriteSignal<BTreeSet<(String, String, String)>>,
+) -> AnyView {
+    let row_class = if is_new_model_group {
+        "model-group-start"
+    } else {
+        ""
+    };
+    let (badge_txt, badge_cls) = status_badge(row.status);
+    let verif = row.verification.as_ref();
+    let comp_val = verif.and_then(VerificationMetrics::answer_accuracy_pct);
+    let comp_txt = match (
+        comp_val,
+        verif.and_then(|m| m.eval_items_passed),
+        verif.and_then(|m| m.eval_items_total),
+    ) {
+        (Some(comp), Some(passed), Some(total)) if total > 0 => {
+            format!("{comp:.1}% ({passed}/{total})")
+        }
+        (Some(comp), _, _) => format!("{comp:.1}%"),
+        _ => "—".to_string(),
+    };
+    let comp_w = bar_pct(comp_val.unwrap_or(0.0), 100.0);
+    let mmlu_txt = format_opt_pct(verif.and_then(|m| m.mmlu_pro_pct));
+    let gsm_txt = format_opt_pct(verif.and_then(|m| m.gsm8k_pct));
+    let he_txt = format_opt_pct(verif.and_then(|m| m.humaneval_pct));
+    let if_txt = format_opt_pct(verif.and_then(|m| m.ifeval_pct));
+    let tqa_txt = format_opt_pct(verif.and_then(|m| m.truthfulqa_pct));
+    let det_txt = match verif {
+        Some(m) if m.deterministic => format!("Deterministic ({}×)", m.repeats),
+        Some(m) => format!("Non-deterministic ({}×)", m.repeats),
+        None => "—".to_string(),
+    };
+    let digest_txt = verif
+        .and_then(|m| m.greedy_token_digest.as_ref())
+        .map(|d| format!("sha:{d}"))
+        .unwrap_or_default();
+    let review_btn = render_review_toggle_button(row, expanded_evals, set_expanded_evals);
+    let key = cell_review_key(row);
+    let can_expand = has_eval_outputs(row);
+    let report_for_drawer = report.clone();
+    let result_for_drawer = row.clone();
+    view! {
+        <tr class=row_class>
+            <td>
+                <div class="cell-main">{row.display_name.clone()}</div>
+                <div class="cell-sub">{format!("W{} · {} · {} · {:.2} GiB", row.wave, row.architecture, row.quantization, row.size_gib)}</div>
+            </td>
+            <td>
+                <div class="cell-main">{row.runtime_id.clone()}</div>
+                <div class="cell-sub">{row.profile_id.clone()}</div>
+            </td>
+            <td><span class=format!("status-pill {badge_cls}")>{badge_txt}</span></td>
+            <td>
+                <div class="cell-main">{comp_txt}</div>
+                {comp_val.map(|_| view! { <div class="bar-track"><div class="bar-fill accuracy" style=format!("width: {comp_w:.1}%")></div></div> })}
+                {review_btn}
+            </td>
+            <td>{mmlu_txt}</td>
+            <td>{gsm_txt}</td>
+            <td>{he_txt}</td>
+            <td>{if_txt}</td>
+            <td>{tqa_txt}</td>
+            <td>
+                <div>{det_txt}</div>
+                {(!digest_txt.is_empty()).then(|| view! { <div class="cell-sub"><code>{digest_txt}</code></div> })}
+            </td>
+        </tr>
+        {move || {
+            if can_expand && expanded_evals.get().contains(&key) {
+                Some(render_eval_review_drawer(&report_for_drawer, &result_for_drawer, 10))
+            } else {
+                None
+            }
+        }}
+    }
+    .into_any()
+}
+
+fn render_accuracy_tab(
+    report: &BatchReport,
+    filtered_rows: &[RuntimeModelResult],
+    expanded_evals: ReadSignal<BTreeSet<(String, String, String)>>,
+    set_expanded_evals: WriteSignal<BTreeSet<(String, String, String)>>,
+) -> AnyView {
     let rows_view = filtered_rows
         .iter()
         .enumerate()
         .map(|(idx, r)| {
             let is_new_model_group = idx > 0 && filtered_rows[idx - 1].model_id != r.model_id;
-            let row_class = if is_new_model_group {
-                "model-group-start"
-            } else {
-                ""
-            };
-            let (badge_txt, badge_cls) = status_badge(r.status);
-            let v = r.verification.as_ref();
-            let comp_val = v.and_then(VerificationMetrics::answer_accuracy_pct);
-            let comp_txt = match (
-                comp_val,
-                v.and_then(|m| m.eval_items_passed),
-                v.and_then(|m| m.eval_items_total),
-            ) {
-                (Some(c), Some(p), Some(t)) if t > 0 => format!("{c:.1}% ({p}/{t})"),
-                (Some(c), _, _) => format!("{c:.1}%"),
-                _ => "—".to_string(),
-            };
-            let comp_w = bar_pct(comp_val.unwrap_or(0.0), 100.0);
-            let mmlu_txt = format_opt_pct(v.and_then(|m| m.mmlu_pro_pct));
-            let gsm_txt = format_opt_pct(v.and_then(|m| m.gsm8k_pct));
-            let he_txt = format_opt_pct(v.and_then(|m| m.humaneval_pct));
-            let if_txt = format_opt_pct(v.and_then(|m| m.ifeval_pct));
-            let tqa_txt = format_opt_pct(v.and_then(|m| m.truthfulqa_pct));
-            let det_txt = match v {
-                Some(m) if m.deterministic => format!("Deterministic ({}×)", m.repeats),
-                Some(m) => format!("Non-deterministic ({}×)", m.repeats),
-                None => "—".to_string(),
-            };
-            let digest_txt = v
-                .and_then(|m| m.greedy_token_digest.as_ref())
-                .map(|d| format!("sha:{d}"))
-                .unwrap_or_default();
-            view! {
-                <tr class=row_class>
-                    <td>
-                        <div class="cell-main">{r.display_name.clone()}</div>
-                        <div class="cell-sub">{format!("W{} · {} · {} · {:.2} GiB", r.wave, r.architecture, r.quantization, r.size_gib)}</div>
-                    </td>
-                    <td>
-                        <div class="cell-main">{r.runtime_id.clone()}</div>
-                        <div class="cell-sub">{r.profile_id.clone()}</div>
-                    </td>
-                    <td><span class=format!("status-pill {badge_cls}")>{badge_txt}</span></td>
-                    <td>
-                        <div class="cell-main">{comp_txt}</div>
-                        {comp_val.map(|_| view! { <div class="bar-track"><div class="bar-fill accuracy" style=format!("width: {comp_w:.1}%")></div></div> })}
-                    </td>
-                    <td>{mmlu_txt}</td>
-                    <td>{gsm_txt}</td>
-                    <td>{he_txt}</td>
-                    <td>{if_txt}</td>
-                    <td>{tqa_txt}</td>
-                    <td>
-                        <div>{det_txt}</div>
-                        {(!digest_txt.is_empty()).then(|| view! { <div class="cell-sub"><code>{digest_txt}</code></div> })}
-                    </td>
-                </tr>
-            }
+            render_accuracy_row(
+                report,
+                r,
+                is_new_model_group,
+                expanded_evals,
+                set_expanded_evals,
+            )
         })
         .collect_view();
 
@@ -602,6 +805,8 @@ pub fn App() -> impl IntoView {
     let has_explicit_tab = read_query_param("tab").is_some();
     let (tab_sig, set_tab) = signal::<PortalTab>(initial_tab);
     let (copied_sig, set_copied) = signal::<Option<String>>(None);
+    let (expanded_evals_sig, set_expanded_evals) =
+        signal::<BTreeSet<(String, String, String)>>(BTreeSet::new());
     let refresh_sigs = LiveRefreshSignals {
         progress: progress_sig,
         set_progress,
@@ -943,6 +1148,8 @@ pub fn App() -> impl IntoView {
                 let report_for_csv = report.clone();
                 let filter_for_csv = filter.clone();
                 let filter_for_progress = filter.clone();
+                let report_for_stages = report.clone();
+                let report_for_accuracy = report.clone();
                 let report_for_history = report.clone();
                 let report_for_repro = report.clone();
                 let report_for_raw = report.clone();
@@ -1200,7 +1407,14 @@ pub fn App() -> impl IntoView {
                     </section>
 
                     {move || match tab_sig.get() {
-                        PortalTab::Stages => render_stages_tab(&filtered_rows, max_prefill, max_decode),
+                        PortalTab::Stages => render_stages_tab(
+                            &report_for_stages,
+                            &filtered_rows,
+                            max_prefill,
+                            max_decode,
+                            expanded_evals_sig,
+                            set_expanded_evals,
+                        ),
                         PortalTab::Progress => {
                             let prog = progress_sig.get();
                             render_progress_tab(
@@ -1211,7 +1425,12 @@ pub fn App() -> impl IntoView {
                                 refresh_sigs,
                             )
                         }
-                        PortalTab::Accuracy => render_accuracy_tab(&filtered_rows),
+                        PortalTab::Accuracy => render_accuracy_tab(
+                            &report_for_accuracy,
+                            &filtered_rows,
+                            expanded_evals_sig,
+                            set_expanded_evals,
+                        ),
                         PortalTab::History => render_history_tab(&report_for_history, baseline_sig.get(), &filter),
                         PortalTab::Reproduce => {
                             let cards = filter
