@@ -72,13 +72,36 @@ PY
       --raw-prompt --ignore-eos --json \
       "${FLAGS[@]}" > "${OUT_DIR}/jero_diag_stdout.json" 2> "${OUT_DIR}/jero_diag_stderr.log"
     RC=$?
+    python3 - "${RC}" "${OUT_DIR}/jero_diag_stdout.json" "${OUT_DIR}/jero_diag_stderr.log" "${OUT_DIR}/time_v.log" "${OUT_DIR}/raw_exec.json" <<'PY'
+import json, pathlib, re, sys
+rc = int(sys.argv[1])
+stdout_p = pathlib.Path(sys.argv[2])
+stderr_p = pathlib.Path(sys.argv[3])
+time_p = pathlib.Path(sys.argv[4])
+out_p = pathlib.Path(sys.argv[5])
+err = stderr_p.read_text(encoding="utf-8", errors="replace").strip()[-500:] if stderr_p.is_file() else ""
+rss_kb = 0
+if time_p.is_file():
+    m = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", time_p.read_text(encoding="utf-8", errors="replace"))
+    if m:
+        rss_kb = int(m.group(1))
+payload = None
+if stdout_p.is_file() and stdout_p.read_text(encoding="utf-8", errors="replace").strip():
+    try:
+        payload = json.loads(stdout_p.read_text(encoding="utf-8"))
+    except Exception:
+        payload = None
+out_p.write_text(json.dumps({"exit_code": rc, "peak_rss_mib": rss_kb / 1024.0, "payload": payload, "stderr": err}, indent=2), encoding="utf-8")
+PY
     if [[ "${RC}" -eq 0 && -n "${MU_BENCH_EVAL_DATASET:-}" && -f "${MU_BENCH_EVAL_DATASET}" ]]; then
+      EVAL_TIMEOUT="${MU_BENCH_EVAL_TIMEOUT_SECS:-300}"
       if [[ -n "${MU_BENCH_AI_PIN:-}" && -x "${MU_BENCH_AI_PIN}" ]]; then
-        python3 - "${MODEL_FILE}" "${STAGE_DIR}/bin/jero-diag" "${MU_BENCH_EVAL_DATASET}" "${OUT_DIR}" "${FLAGS[@]}" <<'PY' || true
+        python3 - "${MODEL_FILE}" "${STAGE_DIR}/bin/jero-diag" "${MU_BENCH_EVAL_DATASET}" "${OUT_DIR}" "${EVAL_TIMEOUT}" "${FLAGS[@]}" <<'PY' || true
 import json, os, pathlib, signal, socket, subprocess, sys, time, urllib.request
 
-model_file, diag_bin, ds_path, out_dir = sys.argv[1:5]
-extra_flags = sys.argv[5:]
+model_file, diag_bin, ds_path, out_dir, eval_timeout = sys.argv[1:6]
+extra_flags = sys.argv[6:]
+deadline = time.monotonic() + max(1.0, float(eval_timeout))
 out_p = pathlib.Path(out_dir)
 items = [json.loads(ln) for ln in pathlib.Path(ds_path).read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
 if not items:
@@ -96,18 +119,25 @@ base = f"http://127.0.0.1:{port}"
 responses = []
 try:
     ready = False
-    for _ in range(240):
+    while time.monotonic() < deadline:
         if proc.poll() is not None:
             break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         try:
-            with urllib.request.urlopen(f"{base}/v1/health", timeout=2) as r:
+            with urllib.request.urlopen(f"{base}/v1/health", timeout=min(2.0, remaining)) as r:
                 if r.status == 200:
                     ready = True
                     break
         except Exception:
-            time.sleep(0.25)
+            time.sleep(min(0.25, max(0.01, deadline - time.monotonic())))
     if ready:
         for it in items:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            req_timeout = max(1.0, min(180.0, remaining))
             out_txt = ""
             chat_payload = json.dumps({
                 "model": "local",
@@ -117,10 +147,13 @@ try:
             }).encode("utf-8")
             try:
                 req = urllib.request.Request(f"{base}/v1/chat/completions", data=chat_payload, headers={"Content-Type": "application/json"}, method="POST")
-                with urllib.request.urlopen(req, timeout=180) as r:
+                with urllib.request.urlopen(req, timeout=req_timeout) as r:
                     body = json.loads(r.read().decode("utf-8"))
                 out_txt = str(body["choices"][0]["message"].get("content") or "")
             except Exception:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
                 try:
                     comp_payload = json.dumps({
                         "prompt": it["prompt"],
@@ -128,7 +161,7 @@ try:
                         "max_tokens": 48,
                     }).encode("utf-8")
                     req = urllib.request.Request(f"{base}/v1/completions", data=comp_payload, headers={"Content-Type": "application/json"}, method="POST")
-                    with urllib.request.urlopen(req, timeout=180) as r:
+                    with urllib.request.urlopen(req, timeout=max(1.0, min(180.0, remaining))) as r:
                         body = json.loads(r.read().decode("utf-8"))
                     out_txt = str(body["choices"][0].get("text") or "")
                 except Exception:
@@ -161,40 +194,32 @@ PY
         fi
       fi
       if [[ ! -s "${OUT_DIR}/verification.json" ]]; then
-        mu_run_with_rss "${OUT_DIR}/eval_time_v.log" \
-          "${STAGE_DIR}/bin/jero-diag" \
-          --model "${MODEL_FILE}" \
-          --eval-suite all \
-          --eval-dataset "${MU_BENCH_EVAL_DATASET}" \
-          --n-ctx 512 \
-          --max-tokens 48 \
-          --export-eval "${OUT_DIR}/jero_eval.json" \
-          --json \
-          "${FLAGS[@]}" > /dev/null 2> "${OUT_DIR}/jero_eval_stderr.log" || true
+        if command -v timeout >/dev/null 2>&1; then
+          timeout --signal=TERM --kill-after=15s "${EVAL_TIMEOUT}" \
+            "${STAGE_DIR}/bin/jero-diag" \
+            --model "${MODEL_FILE}" \
+            --eval-suite all \
+            --eval-dataset "${MU_BENCH_EVAL_DATASET}" \
+            --n-ctx 512 \
+            --max-tokens 48 \
+            --export-eval "${OUT_DIR}/jero_eval.json" \
+            --json \
+            "${FLAGS[@]}" > /dev/null 2> "${OUT_DIR}/jero_eval_stderr.log" || true
+        else
+          mu_run_with_rss "${OUT_DIR}/eval_time_v.log" \
+            "${STAGE_DIR}/bin/jero-diag" \
+            --model "${MODEL_FILE}" \
+            --eval-suite all \
+            --eval-dataset "${MU_BENCH_EVAL_DATASET}" \
+            --n-ctx 512 \
+            --max-tokens 48 \
+            --export-eval "${OUT_DIR}/jero_eval.json" \
+            --json \
+            "${FLAGS[@]}" > /dev/null 2> "${OUT_DIR}/jero_eval_stderr.log" || true
+        fi
       fi
     fi
     set -e
-    python3 - "${RC}" "${OUT_DIR}/jero_diag_stdout.json" "${OUT_DIR}/jero_diag_stderr.log" "${OUT_DIR}/time_v.log" "${OUT_DIR}/raw_exec.json" <<'PY'
-import json, pathlib, re, sys
-rc = int(sys.argv[1])
-stdout_p = pathlib.Path(sys.argv[2])
-stderr_p = pathlib.Path(sys.argv[3])
-time_p = pathlib.Path(sys.argv[4])
-out_p = pathlib.Path(sys.argv[5])
-err = stderr_p.read_text(encoding="utf-8", errors="replace").strip()[-500:] if stderr_p.is_file() else ""
-rss_kb = 0
-if time_p.is_file():
-    m = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", time_p.read_text(encoding="utf-8", errors="replace"))
-    if m:
-        rss_kb = int(m.group(1))
-payload = None
-if stdout_p.is_file() and stdout_p.read_text(encoding="utf-8", errors="replace").strip():
-    try:
-        payload = json.loads(stdout_p.read_text(encoding="utf-8"))
-    except Exception:
-        payload = None
-out_p.write_text(json.dumps({"exit_code": rc, "peak_rss_mib": rss_kb / 1024.0, "payload": payload, "stderr": err}, indent=2), encoding="utf-8")
-PY
     ;;
   measure)
     python3 - "${OUT_DIR}/raw_exec.json" "${OUT_DIR}/stage_metrics.json" "${MU_BENCH_SIZE_GIB:-0}" "${MU_BENCH_ACTIVE_PARAMS_B:-0}" "${MU_BENCH_PROMPT_TOKENS:-128}" "${MU_BENCH_GEN_TOKENS:-64}" "${MU_BENCH_REPEATS:-3}" "${OUT_DIR}/jero_eval.json" "${OUT_DIR}/verification.json" <<'PY'
