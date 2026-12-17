@@ -21,7 +21,7 @@ cpu_affinity_mask = "0x00FF"
 threads = 8
 vlen_bits = 256
 ime_matrix = false
-runtime_flags = ["--cluster", "x100", "--ime", "off", "--threads", "8", "--coord", "rayon"]
+runtime_flags = ["--cluster", "x100", "--cores", "0x00FF", "--ime", "off", "--threads", "8", "--coord", "rayon"]
 
 [[runtimes.profiles]]
 id = "a100-ime"
