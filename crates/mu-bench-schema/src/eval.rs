@@ -212,6 +212,7 @@ pub fn score_verification(
                 id: item.id.clone(),
                 output: output.to_string(),
                 passed: ok,
+                ..EvalItemVerdict::default()
             });
         }
     }
@@ -265,6 +266,427 @@ pub fn score_verification(
         eval_items_total: Some(total_items),
         items: verdicts,
     }
+}
+
+/// Canonical multimodal evaluation dataset item (`config/modality_eval_suite.jsonl`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModalityEvalItem {
+    /// Unique benchmark item identifier.
+    pub id: String,
+    /// Target workload modality.
+    pub modality: crate::config::ModelModality,
+    /// Prompt or input descriptor evaluated by the runtime.
+    pub prompt: String,
+    /// Quantitative metric name (`wer`, `psnr_db`, `miou`, `svg_safe`, `watertight`, `exact_match`, etc.).
+    pub metric_name: String,
+    /// Deterministic pass threshold.
+    pub pass_threshold: f64,
+    /// Whether lower values indicate better quality (e.g. `wer`).
+    #[serde(default)]
+    pub lower_is_better: bool,
+    /// Upstream source dataset SPDX license.
+    pub source_license: String,
+    /// Contamination audit status (`verified_clean`).
+    pub contamination_status: String,
+}
+
+/// Captured quantitative result and review artifacts for one multimodal evaluation item.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ModalityEvalResponse {
+    /// Matching [`ModalityEvalItem::id`].
+    pub id: String,
+    /// Human-readable output summary or decoded transcript/SVG snippet.
+    #[serde(default)]
+    pub output: String,
+    /// Optional measured quantitative metric value.
+    #[serde(default)]
+    pub metric_value: Option<f64>,
+    /// Optional explicit pass override (still validated against threshold when `metric_value` is present).
+    #[serde(default)]
+    pub passed: Option<bool>,
+    /// Optional bounded review artifacts produced for this item.
+    #[serde(default)]
+    pub artifacts: Vec<crate::metrics::ReviewArtifactRef>,
+}
+
+/// Return the embedded canonical multimodal evaluation suite from `config/modality_eval_suite.jsonl`.
+#[must_use]
+pub fn default_modality_eval_suite() -> Vec<ModalityEvalItem> {
+    parse_modality_eval_suite_jsonl(include_str!("../../../config/modality_eval_suite.jsonl"))
+        .unwrap_or_default()
+}
+
+/// Parse and validate a JSONL multimodal evaluation suite.
+///
+/// # Errors
+/// Returns [`SchemaError`] if JSONL parsing fails, duplicate IDs exist, or invariants are violated.
+pub fn parse_modality_eval_suite_jsonl(jsonl: &str) -> Result<Vec<ModalityEvalItem>, SchemaError> {
+    let mut items = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+
+    for line in jsonl.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let item: ModalityEvalItem = serde_json::from_str(trimmed)?;
+        if item.id.trim().is_empty() {
+            return Err(SchemaError::EmptyField {
+                field: "modality_eval_suite[].id",
+            });
+        }
+        if item.prompt.trim().is_empty() {
+            return Err(SchemaError::EmptyField {
+                field: "modality_eval_suite[].prompt",
+            });
+        }
+        if item.metric_name.trim().is_empty() {
+            return Err(SchemaError::EmptyField {
+                field: "modality_eval_suite[].metric_name",
+            });
+        }
+        if !item.pass_threshold.is_finite() {
+            return Err(SchemaError::InvalidValue {
+                field: "modality_eval_suite[].pass_threshold",
+                reason: "pass_threshold must be finite",
+            });
+        }
+        if item.contamination_status != "verified_clean" {
+            return Err(SchemaError::InvalidValue {
+                field: "modality_eval_suite[].contamination_status",
+                reason: "must equal 'verified_clean'",
+            });
+        }
+        if !seen_ids.insert(item.id.clone()) {
+            return Err(SchemaError::DuplicateId {
+                kind: "modality_eval_suite item",
+                id: item.id,
+            });
+        }
+        items.push(item);
+    }
+
+    if items.is_empty() {
+        return Err(SchemaError::EmptyField {
+            field: "modality_eval_suite",
+        });
+    }
+    Ok(items)
+}
+
+/// Validate that a review artifact path is strictly relative under `artifacts/` with no traversal.
+#[must_use]
+pub fn validate_artifact_rel_path(rel_path: &str) -> bool {
+    if rel_path.is_empty()
+        || rel_path.starts_with('/')
+        || rel_path.contains('\\')
+        || rel_path.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    let Some(tail) = rel_path.strip_prefix("artifacts/") else {
+        return false;
+    };
+    if tail.is_empty() || tail.ends_with('/') {
+        return false;
+    }
+    tail.split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Strictly validate an SVG payload for well-formed graphic primitives and zero active/external content.
+///
+/// # Errors
+/// Returns a static diagnostic string when XML framing is incomplete or forbidden tokens appear.
+pub fn validate_svg_security_and_xml(svg: &str) -> Result<(), &'static str> {
+    const PRIMITIVES: [&str; 9] = [
+        "<path",
+        "<rect",
+        "<circle",
+        "<ellipse",
+        "<line",
+        "<polyline",
+        "<polygon",
+        "<text",
+        "<g",
+    ];
+    const FORBIDDEN: [&str; 12] = [
+        "<script",
+        "<foreignobject",
+        "javascript:",
+        "<!doctype",
+        "<!entity",
+        "onload=",
+        "onerror=",
+        "onclick=",
+        "onmouseover=",
+        "http://",
+        "https://",
+        "data:text/html",
+    ];
+    let lower = svg.to_ascii_lowercase();
+    if !lower.contains("<svg") || !lower.contains("</svg>") {
+        return Err("missing <svg>...</svg> root wrapper");
+    }
+    if !PRIMITIVES.iter().any(|tag| lower.contains(tag)) {
+        return Err("SVG contains no graphic primitive elements");
+    }
+    for tok in FORBIDDEN {
+        if lower.contains(tok) {
+            return Err("SVG rejected by fail-closed security sanitizer");
+        }
+    }
+    Ok(())
+}
+
+/// Validate a RIFF/WAVE payload header and confirm non-silent PCM sample energy.
+///
+/// # Errors
+/// Returns a static diagnostic string if the header is invalid or the signal is all zeros.
+pub fn validate_wav_signal_bytes(bytes: &[u8]) -> Result<(), &'static str> {
+    if bytes.len() < 44 {
+        return Err("WAV payload shorter than 44-byte RIFF header");
+    }
+    if &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("invalid RIFF/WAVE magic header");
+    }
+    let mut offset = 12_usize;
+    let mut saw_fmt = false;
+    let mut data_slice: Option<&[u8]> = None;
+    while offset + 8 <= bytes.len() {
+        let chunk_id = &bytes[offset..offset + 4];
+        let chunk_sz = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        let payload_start = offset + 8;
+        let payload_end = payload_start.saturating_add(chunk_sz);
+        if payload_end > bytes.len() {
+            return Err("truncated RIFF chunk");
+        }
+        if chunk_id == b"fmt " {
+            saw_fmt = chunk_sz >= 16;
+        } else if chunk_id == b"data" {
+            data_slice = Some(&bytes[payload_start..payload_end]);
+        }
+        offset = payload_end.saturating_add(chunk_sz & 1);
+    }
+    if !saw_fmt {
+        return Err("missing valid fmt chunk");
+    }
+    let Some(data) = data_slice else {
+        return Err("missing data chunk");
+    };
+    if data.is_empty() {
+        return Err("empty WAV data chunk");
+    }
+    if !data.iter().any(|&b| b != 0) {
+        return Err("WAV payload is completely silent");
+    }
+    Ok(())
+}
+
+/// Validate magic bytes and minimum header length for PNG or WebP raster artifacts.
+///
+/// # Errors
+/// Returns a static diagnostic string if the bytes are not a valid PNG or WebP container.
+pub fn validate_png_or_webp_bytes(bytes: &[u8]) -> Result<&'static str, &'static str> {
+    const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    if bytes.len() >= 24 && bytes[0..8] == PNG_MAGIC {
+        return Ok("image/png");
+    }
+    if bytes.len() >= 16 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Ok("image/webp");
+    }
+    Err("invalid PNG or WebP magic header")
+}
+
+/// Validate binary glTF 2.0 (`.glb`) or ASCII `.ply` 3D artifact bytes and return up to 256
+/// normalized preview vertices in `[-1.0, 1.0]^3` for inline orthographic projection.
+///
+/// # Errors
+/// Returns a static diagnostic string if the payload header or vertex data is malformed.
+pub fn validate_glb_or_ply_bytes(bytes: &[u8]) -> Result<Vec<[f32; 3]>, &'static str> {
+    if bytes.len() >= 12 && &bytes[0..4] == b"glTF" {
+        let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let declared_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+        if version != 2 || declared_len > bytes.len() || declared_len < 12 {
+            return Err("invalid GLB v2 header or truncated length");
+        }
+        return Ok(Vec::new());
+    }
+    let text =
+        core::str::from_utf8(bytes).map_err(|_| "unrecognized binary GLB or non-UTF8 PLY")?;
+    if !text.starts_with("ply\n") && !text.starts_with("ply\r\n") {
+        return Err("missing ply header");
+    }
+    if !text.contains("end_header") {
+        return Err("missing PLY end_header marker");
+    }
+    let (_, body) = text.split_once("end_header").ok_or("missing end_header")?;
+    let mut raw_pts: Vec<[f32; 3]> = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let (Some(xs), Some(ys), Some(zs)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if let (Ok(x), Ok(y), Ok(z)) = (xs.parse::<f32>(), ys.parse::<f32>(), zs.parse::<f32>()) {
+            if x.is_finite() && y.is_finite() && z.is_finite() {
+                raw_pts.push([x, y, z]);
+                if raw_pts.len() >= 256 {
+                    break;
+                }
+            } else {
+                return Err("PLY contains non-finite vertex coordinates");
+            }
+        }
+    }
+    if raw_pts.is_empty() {
+        return Err("PLY contains zero parseable vertices");
+    }
+    Ok(normalize_3d_points(&raw_pts))
+}
+
+fn normalize_3d_points(pts: &[[f32; 3]]) -> Vec<[f32; 3]> {
+    let mut min_v = [f32::INFINITY; 3];
+    let mut max_v = [f32::NEG_INFINITY; 3];
+    for p in pts {
+        for axis in 0..3 {
+            min_v[axis] = min_v[axis].min(p[axis]);
+            max_v[axis] = max_v[axis].max(p[axis]);
+        }
+    }
+    let center = [
+        f32::midpoint(min_v[0], max_v[0]),
+        f32::midpoint(min_v[1], max_v[1]),
+        f32::midpoint(min_v[2], max_v[2]),
+    ];
+    let span = (max_v[0] - min_v[0])
+        .max(max_v[1] - min_v[1])
+        .max(max_v[2] - min_v[2]);
+    let scale = if span > 1.0e-6 { 2.0 / span } else { 1.0 };
+    pts.iter()
+        .map(|p| {
+            [
+                (p[0] - center[0]) * scale,
+                (p[1] - center[1]) * scale,
+                (p[2] - center[2]) * scale,
+            ]
+        })
+        .collect()
+}
+
+/// Evaluate captured multimodal responses against matching [`ModalityEvalItem`] thresholds.
+#[must_use]
+pub fn score_modality_verification(
+    items: &[ModalityEvalItem],
+    modality: crate::config::ModelModality,
+    responses: &[ModalityEvalResponse],
+    repeats: u32,
+    deterministic: bool,
+    greedy_token_digest: Option<String>,
+) -> VerificationMetrics {
+    let matching: Vec<&ModalityEvalItem> =
+        items.iter().filter(|i| i.modality == modality).collect();
+    let resp_map: BTreeMap<&str, &ModalityEvalResponse> =
+        responses.iter().map(|r| (r.id.as_str(), r)).collect();
+
+    let mut passed_count: u32 = 0;
+    let mut total_count: u32 = 0;
+    let mut verdicts = Vec::new();
+
+    for item in matching {
+        let Some(resp) = resp_map.get(item.id.as_str()).copied() else {
+            continue;
+        };
+        total_count = total_count.saturating_add(1);
+        let ok = if let Some(val) = resp.metric_value.filter(|v| v.is_finite()) {
+            if item.lower_is_better {
+                val <= item.pass_threshold
+            } else {
+                val >= item.pass_threshold
+            }
+        } else if item.metric_name == "svg_safe" {
+            validate_svg_security_and_xml(&resp.output).is_ok()
+        } else {
+            resp.passed.unwrap_or(false)
+        };
+        if ok {
+            passed_count = passed_count.saturating_add(1);
+        }
+        verdicts.push(EvalItemVerdict {
+            id: item.id.clone(),
+            output: resp.output.clone(),
+            passed: ok,
+            modality: Some(modality),
+            metric_name: Some(item.metric_name.clone()),
+            metric_value: resp.metric_value,
+            threshold: Some(item.pass_threshold),
+            artifacts: resp.artifacts.clone(),
+        });
+    }
+
+    let capability_score_pct = if total_count > 0 {
+        Some((f64::from(passed_count) / f64::from(total_count)) * 100.0)
+    } else {
+        None
+    };
+
+    VerificationMetrics {
+        repeats,
+        deterministic,
+        greedy_token_digest,
+        capability_score_pct,
+        mmlu_pro_pct: None,
+        gsm8k_pct: None,
+        humaneval_pct: None,
+        ifeval_pct: None,
+        truthfulqa_pct: None,
+        eval_items_passed: (total_count > 0).then_some(passed_count),
+        eval_items_total: (total_count > 0).then_some(total_count),
+        items: verdicts,
+    }
+}
+
+/// Re-score stored multimodal [`EvalItemVerdict`] records against an updated multimodal suite.
+#[must_use]
+pub fn rescore_modality_verification(
+    items: &[ModalityEvalItem],
+    modality: crate::config::ModelModality,
+    prev: &VerificationMetrics,
+) -> Option<VerificationMetrics> {
+    if items.is_empty() || prev.items.is_empty() {
+        return None;
+    }
+    let has_modal = prev.items.iter().any(|v| v.modality == Some(modality));
+    if !has_modal {
+        return None;
+    }
+    let responses: Vec<ModalityEvalResponse> = prev
+        .items
+        .iter()
+        .map(|v| ModalityEvalResponse {
+            id: v.id.clone(),
+            output: v.output.clone(),
+            metric_value: v.metric_value,
+            passed: Some(v.passed),
+            artifacts: v.artifacts.clone(),
+        })
+        .collect();
+    Some(score_modality_verification(
+        items,
+        modality,
+        &responses,
+        prev.repeats,
+        prev.deterministic,
+        prev.greedy_token_digest.clone(),
+    ))
 }
 
 /// Re-score stored [`EvalItemVerdict`] outputs against an updated evaluation suite.

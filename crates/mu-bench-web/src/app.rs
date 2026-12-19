@@ -7,18 +7,21 @@ use gloo_net::http::Request;
 use leptos::prelude::*;
 use mu_bench_schema::{
     BatchIndex, BatchProgressReport, BatchReport, CellProgressStatus, FilterState,
-    HardwareTargetSummary, RuntimeModelResult, StatusFilter, VerificationMetrics,
-    compute_regression_report, export_results_csv, render_reproduce_commands,
+    HardwareTargetSummary, ModelModality, ReviewArtifactKind, ReviewArtifactRef,
+    RuntimeModelResult, StatusFilter, VerificationMetrics, compute_regression_report,
+    export_results_csv, render_reproduce_commands,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::Closure;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::view_model::{
-    PortalTab, ProgressRowFilter, bar_pct, build_challenge_issue_url, compute_batch_overview,
-    compute_runtime_kpis, filter_comparison, filter_progress_matrix, format_duration_ms,
-    format_pillar_summary, has_eval_outputs, progress_badge, resolve_eval_review_rows,
-    should_refresh_results, status_badge, summarize_active_execution, transition_badge,
+    PortalTab, ProgressRowFilter, artifact_data_url, bar_pct, build_challenge_issue_url,
+    compute_batch_overview, compute_capability_matrix, compute_runtime_kpis, filter_comparison,
+    filter_progress_matrix, format_duration_ms, format_pillar_summary, format_pipeline_sub_stages,
+    format_primary_throughput, has_eval_outputs, progress_badge, project_3d_points_svg,
+    resolve_eval_review_rows, should_refresh_results, status_badge, summarize_active_execution,
+    transition_badge,
 };
 
 type IntervalEntry = (i32, Closure<dyn FnMut()>);
@@ -122,6 +125,7 @@ async fn fetch_batch_report_and_progress(
                     runtimes: Vec::new(),
                     models: Vec::new(),
                     eval_suite: Vec::new(),
+                    modality_eval_suite: Vec::new(),
                     results: Vec::new(),
                 };
                 Ok((placeholder, prog, false))
@@ -145,7 +149,13 @@ fn read_query_param(key: &str) -> Option<String> {
     None
 }
 
-fn sync_url_query(batch: &str, compare: Option<&str>, runtimes: &BTreeSet<String>, tab: PortalTab) {
+fn sync_url_query(
+    batch: &str,
+    compare: Option<&str>,
+    runtimes: &BTreeSet<String>,
+    tab: PortalTab,
+    modality: Option<ModelModality>,
+) {
     if let Some(window) = web_sys::window() {
         if let Ok(history) = window.history() {
             let mut params = vec![format!("batch={batch}")];
@@ -157,6 +167,9 @@ fn sync_url_query(batch: &str, compare: Option<&str>, runtimes: &BTreeSet<String
             if !runtimes.is_empty() {
                 let joined: Vec<&str> = runtimes.iter().map(String::as_str).collect();
                 params.push(format!("runtimes={}", joined.join(",")));
+            }
+            if let Some(m) = modality {
+                params.push(format!("modality={}", m.as_str()));
             }
             if tab != PortalTab::Stages {
                 params.push(format!("tab={}", tab.as_query_str()));
@@ -296,6 +309,176 @@ fn render_review_toggle_button(
     )
 }
 
+fn render_image_artifact(
+    url: String,
+    caption: String,
+    boxes: Vec<mu_bench_schema::SpatialBoxOverlay>,
+) -> AnyView {
+    let alt_txt = caption.clone();
+    view! {
+        <div class="review-image-stage">
+            <img class="review-image" loading="lazy" src=url.clone() alt=alt_txt />
+            {(!boxes.is_empty()).then(|| {
+                let rects = boxes
+                    .into_iter()
+                    .map(|b| {
+                        let x = (b.x1.clamp(0.0, 1.0)) * 100.0;
+                        let y = (b.y1.clamp(0.0, 1.0)) * 100.0;
+                        let w = (b.x2 - b.x1).clamp(0.01, 1.0) * 100.0;
+                        let h = (b.y2 - b.y1).clamp(0.01, 1.0) * 100.0;
+                        let ty = (y - 1.2).max(3.5);
+                        let lbl = format!("{} ({:.2})", b.label, b.score);
+                        view! {
+                            <g>
+                                <rect
+                                    x=format!("{x:.2}")
+                                    y=format!("{y:.2}")
+                                    width=format!("{w:.2}")
+                                    height=format!("{h:.2}")
+                                    fill="none"
+                                    stroke="#58a6ff"
+                                    stroke-width="0.8"
+                                />
+                                <text
+                                    x=format!("{x:.2}")
+                                    y=format!("{ty:.2}")
+                                    fill="#58a6ff"
+                                    font-size="3.4"
+                                    font-family="ui-monospace, Menlo, monospace"
+                                >
+                                    {lbl}
+                                </text>
+                            </g>
+                        }
+                    })
+                    .collect_view();
+                view! {
+                    <svg class="review-box-overlay" viewBox="0 0 100 100" preserveAspectRatio="none">
+                        {rects}
+                    </svg>
+                }
+            })}
+        </div>
+        <div class="review-artifact-meta">
+            <span>{caption}</span>
+            <a class="dl-btn-inline" href=url target="_blank" rel="noopener">"Open Image ↗"</a>
+        </div>
+    }
+    .into_any()
+}
+
+fn render_3d_artifact(url: String, caption: String, points: &[[f32; 3]]) -> AnyView {
+    let views = [("Iso", "iso"), ("Front", "front"), ("Top", "top")]
+        .into_iter()
+        .map(|(label, mode)| {
+            let projected = project_3d_points_svg(points, mode);
+            let circles = projected
+                .into_iter()
+                .map(|(cx, cy)| {
+                    view! {
+                        <circle
+                            cx=format!("{cx:.1}")
+                            cy=format!("{cy:.1}")
+                            r="2.2"
+                            fill="#58a6ff"
+                            fill-opacity="0.88"
+                        />
+                    }
+                })
+                .collect_view();
+            view! {
+                <figure class="review-3d-pane">
+                    <svg class="review-3d-svg" viewBox="-110 -110 220 220">
+                        <rect x="-108" y="-108" width="216" height="216" rx="8" fill="#090d13" stroke="#30363d" stroke-width="1.5" />
+                        <line x1="-96" y1="0" x2="96" y2="0" stroke="#21262d" stroke-width="1" />
+                        <line x1="0" y1="-96" x2="0" y2="96" stroke="#21262d" stroke-width="1" />
+                        {circles}
+                    </svg>
+                    <figcaption>{label}</figcaption>
+                </figure>
+            }
+        })
+        .collect_view();
+    view! {
+        <div class="review-3d-strip">{views}</div>
+        <div class="review-artifact-meta">
+            <span>{caption}</span>
+            <a class="dl-btn-inline" href=url download>"Download GLB/PLY"</a>
+        </div>
+    }
+    .into_any()
+}
+
+fn render_artifact_preview(batch_id: &str, art: &ReviewArtifactRef) -> Option<AnyView> {
+    let url = artifact_data_url(batch_id, &art.rel_path)?;
+    let caption = art.caption.clone().unwrap_or_else(|| art.rel_path.clone());
+    let sha_short: String = art.sha256.chars().take(12).collect();
+    let meta_line = format!(
+        "{} · {} B · sha256:{sha_short}",
+        art.mime_type, art.byte_len
+    );
+
+    let body = match art.kind {
+        ReviewArtifactKind::Audio => view! {
+            <audio class="review-audio" controls preload="metadata" src=url.clone()></audio>
+            <div class="review-artifact-meta">
+                <span>{caption}</span>
+                <a class="dl-btn-inline" href=url download>"Download Audio"</a>
+            </div>
+        }
+        .into_any(),
+        ReviewArtifactKind::Video => view! {
+            <video class="review-video" controls preload="metadata" playsinline muted src=url.clone()></video>
+            <div class="review-artifact-meta">
+                <span>{caption}</span>
+                <a class="dl-btn-inline" href=url download>"Download Video"</a>
+            </div>
+        }
+        .into_any(),
+        ReviewArtifactKind::Image => render_image_artifact(url, caption, art.boxes.clone()),
+        ReviewArtifactKind::Svg => {
+            let rel_path_disp = art.rel_path.clone();
+            let sha_full = art.sha256.clone();
+            view! {
+                {leptos::html::iframe()
+                    .class("review-svg-sandbox")
+                    .attr("sandbox", "")
+                    .attr("referrerpolicy", "no-referrer")
+                    .attr("loading", "lazy")
+                    .attr("src", url.clone())
+                    .attr("title", "Sandboxed SVG output")}
+                <details class="review-xml-details">
+                    <summary>"Inspect SVG XML & SHA-256"</summary>
+                    <div class="cell-sub">{format!("Path: {rel_path_disp}")}</div>
+                    <div class="cell-sub"><code>{format!("sha256:{sha_full}")}</code></div>
+                    <a class="dl-btn-inline" href=url target="_blank" rel="noopener">"Open raw SVG source ↗"</a>
+                </details>
+            }
+            .into_any()
+        }
+        ReviewArtifactKind::Model3d => {
+            render_3d_artifact(url, caption, &art.preview_points_3d)
+        }
+        ReviewArtifactKind::JsonOverlay => view! {
+            <div class="review-artifact-meta">
+                <span>{caption}</span>
+                <a class="dl-btn-inline" href=url target="_blank" rel="noopener">"Open JSON overlay ↗"</a>
+            </div>
+        }
+        .into_any(),
+    };
+
+    Some(
+        view! {
+            <div class="review-artifact-card">
+                {body}
+                <div class="cell-sub"><code>{meta_line}</code></div>
+            </div>
+        }
+        .into_any(),
+    )
+}
+
 fn render_eval_review_drawer(
     report: &BatchReport,
     result: &RuntimeModelResult,
@@ -322,21 +505,34 @@ fn render_eval_review_drawer(
             };
             let challenge_url = build_challenge_issue_url(&batch_id, result, &row);
             let is_empty_out = row.output.trim().is_empty();
+            let metric_summary = row.metric_summary.clone();
+            let artifact_cards: Vec<AnyView> = row
+                .artifacts
+                .iter()
+                .filter_map(|art| render_artifact_preview(&batch_id, art))
+                .collect();
+            let has_artifacts = !artifact_cards.is_empty();
             view! {
                 <tr>
                     <td><span class=format!("status-pill {v_cls}")>{v_lbl}</span></td>
                     <td>
                         <div class="cell-main"><code>{row.id}</code></div>
                         <div class="cell-sub">{format!("{} · {}", row.category, row.scoring_method)}</div>
+                        {metric_summary.map(|ms| view! { <div class="metric-pill">{ms}</div> })}
                     </td>
                     <td><pre class="eval-output-box">{row.prompt}</pre></td>
                     <td><pre class="eval-output-box">{row.expected_answer}</pre></td>
                     <td>
-                        {if is_empty_out {
+                        {if is_empty_out && !has_artifacts {
                             view! { <span class="empty-output-tag">"(empty output)"</span> }.into_any()
+                        } else if is_empty_out {
+                            view! { <span class="empty-output-tag">"(media artifact attached)"</span> }.into_any()
                         } else {
                             view! { <pre class="eval-output-box">{row.output}</pre> }.into_any()
                         }}
+                        {has_artifacts.then(|| view! {
+                            <div class="review-artifacts-grid">{artifact_cards}</div>
+                        })}
                     </td>
                     <td>
                         <a
@@ -455,6 +651,13 @@ fn render_stages_row(
         ""
     };
     let (badge_txt, badge_cls) = status_badge(r.status);
+    let modality = r.resolved_modality(report);
+    let primary_tp = format_primary_throughput(r, modality);
+    let sub_stages = r
+        .stages
+        .as_ref()
+        .and_then(|s| s.modality_pipeline.as_ref())
+        .and_then(format_pipeline_sub_stages);
     let (
         load_txt,
         rss_txt,
@@ -487,7 +690,7 @@ fn render_stages_row(
         <tr class=row_class>
             <td>
                 <div class="cell-main">{r.display_name.clone()}</div>
-                <div class="cell-sub">{format!("W{} · {} · {} · {:.2} GiB", r.wave, r.architecture, r.quantization, r.size_gib)}</div>
+                <div class="cell-sub">{format!("W{} · {} · {} · {} · {:.2} GiB", r.wave, modality.short_label(), r.architecture, r.quantization, r.size_gib)}</div>
             </td>
             <td>
                 <div class="cell-main">{r.runtime_id.clone()}</div>
@@ -512,9 +715,21 @@ fn render_stages_row(
                 <div class="cell-sub">{gops_txt}</div>
             </td>
             <td>
-                <div class="cell-main">{format!("{dec_txt} tok/s")}</div>
-                <div class="bar-track"><div class="bar-fill decode" style=format!("width: {dec_pct:.1}%")></div></div>
-                <div class="cell-sub">{format!("TPOT {tpot_txt}")}</div>
+                {if let Some((tp_val, tp_unit)) = primary_tp {
+                    view! {
+                        <div class="cell-main">{format!("{tp_val} {tp_unit}")}</div>
+                        {sub_stages.map(|ss| view! { <div class="cell-sub">{ss}</div> })}
+                    }
+                    .into_any()
+                } else {
+                    view! {
+                        <div class="cell-main">{format!("{dec_txt} tok/s")}</div>
+                        <div class="bar-track"><div class="bar-fill decode" style=format!("width: {dec_pct:.1}%")></div></div>
+                        <div class="cell-sub">{format!("TPOT {tpot_txt}")}</div>
+                        {sub_stages.map(|ss| view! { <div class="cell-sub">{ss}</div> })}
+                    }
+                    .into_any()
+                }}
             </td>
             <td>{timing_txt}</td>
         </tr>
@@ -701,6 +916,99 @@ fn render_accuracy_tab(
                     </tr>
                 </thead>
                 <tbody>{rows_view}</tbody>
+            </table>
+        </div>
+    }
+    .into_any()
+}
+
+fn render_capabilities_tab(report: &BatchReport, filter: &FilterState) -> AnyView {
+    let matrix = compute_capability_matrix(report, filter);
+    if matrix.rows.is_empty() || matrix.columns.is_empty() {
+        return view! {
+            <div class="empty-panel">
+                "No modality capability data matches the current runtime, wave, or modality filter."
+            </div>
+        }
+        .into_any();
+    }
+
+    let head_cols = matrix
+        .columns
+        .iter()
+        .map(|(_, display_name, _, profile_name)| {
+            view! {
+                <th class="matrix-col-head">
+                    <div>{display_name.clone()}</div>
+                    <div class="cell-sub">{profile_name.clone()}</div>
+                </th>
+            }
+        })
+        .collect_view();
+
+    let body_rows = matrix
+        .rows
+        .into_iter()
+        .map(|row| {
+            let unit_label = row.modality.primary_throughput_unit().label();
+            let cells = row
+                .cells
+                .into_iter()
+                .map(|c| {
+                    let cls = if c.evaluated_count == 0 {
+                        "muted"
+                    } else if c.supported_count == c.evaluated_count {
+                        "ok"
+                    } else if c.supported_count > 0 {
+                        "warn"
+                    } else {
+                        "err"
+                    };
+                    let qual_txt = c
+                        .mean_quality_pct
+                        .map_or_else(|| "—".to_string(), |v| format!("Q {v:.1}%"));
+                    let tp_txt = c.median_primary_throughput.map_or_else(
+                        || "—".to_string(),
+                        |v| format!("{v:.2} {}", c.throughput_unit_label),
+                    );
+                    view! {
+                        <td class="cap-cell">
+                            <span class=format!("status-pill {cls}")>
+                                {format!("{}/{}", c.supported_count, c.evaluated_count)}
+                            </span>
+                            <div class="cell-sub">{qual_txt}</div>
+                            <div class="cell-sub">{tp_txt}</div>
+                        </td>
+                    }
+                })
+                .collect_view();
+            view! {
+                <tr>
+                    <td class="sticky-col">
+                        <div class="cell-main">{row.modality.short_label()}</div>
+                        <div class="cell-sub">
+                            {format!("{} · {} catalog · {unit_label}", row.modality.as_str(), row.catalog_models)}
+                        </div>
+                    </td>
+                    {cells}
+                </tr>
+            }
+        })
+        .collect_view();
+
+    view! {
+        <div class="matrix-wrap">
+            <table class="matrix-table">
+                <thead>
+                    <tr>
+                        <th class="sticky-col">
+                            <div>"Modality"</div>
+                            <div class="cell-sub">"Catalog · Unit"</div>
+                        </th>
+                        {head_cols}
+                    </tr>
+                </thead>
+                <tbody>{body_rows}</tbody>
             </table>
         </div>
     }
@@ -903,6 +1211,9 @@ pub fn App() -> impl IntoView {
                                     init_filter.baseline_batch_id = Some(q_cmp);
                                 }
                             }
+                            if let Some(q_mod) = read_query_param("modality") {
+                                init_filter.modality = ModelModality::from_query_str(&q_mod);
+                            }
 
                             let base_id = init_filter.baseline_batch_id.clone();
                             if !has_explicit_tab && !has_results && prog.state.is_running() {
@@ -965,6 +1276,7 @@ pub fn App() -> impl IntoView {
                             f.baseline_batch_id.as_deref(),
                             &f.selected_runtimes,
                             cur_tab,
+                            f.modality,
                         );
                     });
                     set_report.set(Some(rep));
@@ -990,6 +1302,7 @@ pub fn App() -> impl IntoView {
                 f.baseline_batch_id.as_deref(),
                 &f.selected_runtimes,
                 cur_tab,
+                f.modality,
             );
         });
         if base_batch_id.is_empty() {
@@ -1149,11 +1462,25 @@ pub fn App() -> impl IntoView {
                 let filter_for_csv = filter.clone();
                 let filter_for_progress = filter.clone();
                 let report_for_stages = report.clone();
+                let report_for_caps = report.clone();
+                let filter_for_caps = filter.clone();
                 let report_for_accuracy = report.clone();
                 let report_for_history = report.clone();
                 let report_for_repro = report.clone();
                 let report_for_raw = report.clone();
                 let overview_view = render_overview_strip(&filtered_rows);
+
+                let mut present_modalities = BTreeSet::new();
+                for m in &report.models {
+                    present_modalities.insert(m.modality);
+                }
+                for r in &report.results {
+                    present_modalities.insert(r.resolved_modality(&report));
+                }
+                let ordered_modalities: Vec<ModelModality> = ModelModality::ALL
+                    .into_iter()
+                    .filter(|m| present_modalities.contains(m))
+                    .collect();
 
                 let switch_tab = move |next_tab: PortalTab| {
                     set_tab.set(next_tab);
@@ -1163,6 +1490,7 @@ pub fn App() -> impl IntoView {
                         f.baseline_batch_id.as_deref(),
                         &f.selected_runtimes,
                         next_tab,
+                        f.modality,
                     );
                 };
                 let live_banner_view = if cur_tab_for_chips == PortalTab::Progress {
@@ -1199,7 +1527,7 @@ pub fn App() -> impl IntoView {
                                                 f.selected_runtimes.insert(col.runtime_id.clone());
                                             }
                                         }
-                                        sync_url_query(&f.batch_id, f.baseline_batch_id.as_deref(), &f.selected_runtimes, cur_t);
+                                        sync_url_query(&f.batch_id, f.baseline_batch_id.as_deref(), &f.selected_runtimes, cur_t, f.modality);
                                     });
                                 }
                             >
@@ -1218,7 +1546,7 @@ pub fn App() -> impl IntoView {
                                                 on:click=move |_| {
                                                     set_filter.update(|f| {
                                                         f.toggle_runtime(&toggle_id);
-                                                        sync_url_query(&f.batch_id, f.baseline_batch_id.as_deref(), &f.selected_runtimes, cur_tab_for_chips);
+                                                        sync_url_query(&f.batch_id, f.baseline_batch_id.as_deref(), &f.selected_runtimes, cur_tab_for_chips, f.modality);
                                                     });
                                                 }
                                             >
@@ -1232,13 +1560,46 @@ pub fn App() -> impl IntoView {
                                                 on:click=move |_| {
                                                     set_filter.update(|f| {
                                                         f.select_only_runtime(&only_id);
-                                                        sync_url_query(&f.batch_id, f.baseline_batch_id.as_deref(), &f.selected_runtimes, cur_tab_for_chips);
+                                                        sync_url_query(&f.batch_id, f.baseline_batch_id.as_deref(), &f.selected_runtimes, cur_tab_for_chips, f.modality);
                                                     });
                                                 }
                                             >
                                                 "only"
                                             </button>
                                         </div>
+                                    }
+                                })
+                                .collect_view()}
+                        </div>
+
+                        <div class="modality-pills" role="tablist" aria-label="Filter by modality">
+                            <button
+                                class=move || if filter_sig.get().modality.is_none() { "modality-pill active" } else { "modality-pill" }
+                                on:click=move |_| {
+                                    set_filter.update(|f| {
+                                        f.modality = None;
+                                        sync_url_query(&f.batch_id, f.baseline_batch_id.as_deref(), &f.selected_runtimes, cur_tab_for_chips, f.modality);
+                                    });
+                                }
+                            >
+                                "All Modalities"
+                            </button>
+                            {ordered_modalities
+                                .into_iter()
+                                .map(|m| {
+                                    let is_active = filter.modality == Some(m);
+                                    view! {
+                                        <button
+                                            class=if is_active { "modality-pill active" } else { "modality-pill" }
+                                            on:click=move |_| {
+                                                set_filter.update(|f| {
+                                                    f.modality = if f.modality == Some(m) { None } else { Some(m) };
+                                                    sync_url_query(&f.batch_id, f.baseline_batch_id.as_deref(), &f.selected_runtimes, cur_tab_for_chips, f.modality);
+                                                });
+                                            }
+                                        >
+                                            {m.short_label()}
+                                        </button>
                                     }
                                 })
                                 .collect_view()}
@@ -1293,6 +1654,12 @@ pub fn App() -> impl IntoView {
                             on:click=move |_| switch_tab(PortalTab::Stages)
                         >
                             "Stage-Split Comparison"
+                        </button>
+                        <button
+                            class=move || if tab_sig.get() == PortalTab::Capabilities { "tab active" } else { "tab" }
+                            on:click=move |_| switch_tab(PortalTab::Capabilities)
+                        >
+                            "Capability Matrix"
                         </button>
                         <button
                             class=move || if tab_sig.get() == PortalTab::Progress { "tab active" } else { "tab" }
@@ -1415,6 +1782,9 @@ pub fn App() -> impl IntoView {
                             expanded_evals_sig,
                             set_expanded_evals,
                         ),
+                        PortalTab::Capabilities => {
+                            render_capabilities_tab(&report_for_caps, &filter_for_caps)
+                        }
                         PortalTab::Progress => {
                             let prog = progress_sig.get();
                             render_progress_tab(

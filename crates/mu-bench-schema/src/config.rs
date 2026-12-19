@@ -88,6 +88,10 @@ pub struct RuntimeEntry {
     /// When empty, all model quantizations are attempted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supported_quantizations: Vec<String>,
+    /// Optional allow-list of [`ModelModality`] workloads supported by this runtime.
+    /// When empty, all modalities are attempted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_modalities: Vec<ModelModality>,
 }
 
 impl RuntimeEntry {
@@ -101,6 +105,12 @@ impl RuntimeEntry {
         self.supported_quantizations
             .iter()
             .any(|allowed| normalize_quant_token(allowed) == norm_model)
+    }
+
+    /// Return `true` when `modality` is permitted by [`Self::supported_modalities`].
+    #[must_use]
+    pub fn allows_modality(&self, modality: ModelModality) -> bool {
+        self.supported_modalities.is_empty() || self.supported_modalities.contains(&modality)
     }
 }
 
@@ -205,27 +215,194 @@ fn validate_runtime_entry(rt: &RuntimeEntry) -> Result<(), SchemaError> {
 }
 
 /// Model workload modality.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelModality {
     /// Causal autoregressive text generation.
     #[default]
     CausalLm,
-    /// Bidirectional encoder / classifier / embedding.
+    /// Bidirectional encoder / classifier / embedding / reranker.
     Encoder,
-    /// Non-tokenized numerical tensor model.
+    /// Per-token sequence labeling (NER / PII), extractive QA, and zero-shot NLI.
+    TokenClassification,
+    /// Non-tokenized numerical tensor model (tabular / time-series / RL).
     NumericalTensor,
+    /// Sparse graph neural network, protein LM (ESM-2), or PDE neural operator (FNO).
+    GraphScientific,
+    /// Speech recognition, translation, VAD, diarization, stem separation, or audio embeddings.
+    AudioUnderstanding,
+    /// Text-to-speech and speech-to-speech synthesis.
+    TextToSpeech,
+    /// Text-to-audio sound effects and music synthesis.
+    TextToAudio,
+    /// Raster image generation, editing, inpainting, and super-resolution.
+    TextToGraphicRaster,
+    /// Vector graphic (SVG) synthesis.
+    TextToGraphicVector,
+    /// Spatiotemporal text-to-video / image-to-video synthesis.
+    TextToVideo,
+    /// Text/image-to-3D mesh (GLB) or Gaussian splat (PLY) synthesis.
+    #[serde(rename = "geometry_3d")]
+    Geometry3d,
+    /// Dense spatial vision (detection, segmentation, depth, OCR).
+    SpatialVision,
 }
 
 impl ModelModality {
+    /// Canonical ordered list of all 13 supported modalities.
+    pub const ALL: [Self; 13] = [
+        Self::CausalLm,
+        Self::Encoder,
+        Self::TokenClassification,
+        Self::NumericalTensor,
+        Self::GraphScientific,
+        Self::AudioUnderstanding,
+        Self::TextToSpeech,
+        Self::TextToAudio,
+        Self::TextToGraphicRaster,
+        Self::TextToGraphicVector,
+        Self::TextToVideo,
+        Self::Geometry3d,
+        Self::SpatialVision,
+    ];
+
     /// Return the canonical `snake_case` modality identifier.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::CausalLm => "causal_lm",
             Self::Encoder => "encoder",
+            Self::TokenClassification => "token_classification",
             Self::NumericalTensor => "numerical_tensor",
+            Self::GraphScientific => "graph_scientific",
+            Self::AudioUnderstanding => "audio_understanding",
+            Self::TextToSpeech => "text_to_speech",
+            Self::TextToAudio => "text_to_audio",
+            Self::TextToGraphicRaster => "text_to_graphic_raster",
+            Self::TextToGraphicVector => "text_to_graphic_vector",
+            Self::TextToVideo => "text_to_video",
+            Self::Geometry3d => "geometry_3d",
+            Self::SpatialVision => "spatial_vision",
         }
+    }
+
+    /// Concise human-readable label for UI pills and matrix headers.
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::CausalLm => "LLM / Causal",
+            Self::Encoder => "Encoder / Embed",
+            Self::TokenClassification => "Token NLP",
+            Self::NumericalTensor => "Tabular / TS",
+            Self::GraphScientific => "Graph / Sci",
+            Self::AudioUnderstanding => "Audio / ASR",
+            Self::TextToSpeech => "TTS / S2S",
+            Self::TextToAudio => "Text-to-Audio",
+            Self::TextToGraphicRaster => "Image / DiT",
+            Self::TextToGraphicVector => "Vector SVG",
+            Self::TextToVideo => "Video",
+            Self::Geometry3d => "3D GLB/PLY",
+            Self::SpatialVision => "Spatial Vision",
+        }
+    }
+
+    /// Primary throughput unit used to summarize this modality.
+    #[must_use]
+    pub const fn primary_throughput_unit(self) -> crate::metrics::ThroughputUnit {
+        use crate::metrics::ThroughputUnit;
+        match self {
+            Self::CausalLm | Self::TextToGraphicVector => ThroughputUnit::TokPerSec,
+            Self::Encoder | Self::TokenClassification | Self::NumericalTensor => {
+                ThroughputUnit::ItemsPerSec
+            }
+            Self::GraphScientific => ThroughputUnit::NodesPerSec,
+            Self::AudioUnderstanding | Self::TextToSpeech | Self::TextToAudio => {
+                ThroughputUnit::RealTimeFactor
+            }
+            Self::TextToGraphicRaster => ThroughputUnit::StepsPerSec,
+            Self::TextToVideo => ThroughputUnit::FramesPerSec,
+            Self::Geometry3d => ThroughputUnit::MeshesPerSec,
+            Self::SpatialVision => ThroughputUnit::MegapixelsPerSec,
+        }
+    }
+
+    /// Parse a query-string or config modality identifier (`?modality=...`).
+    #[must_use]
+    pub fn from_query_str(raw: &str) -> Option<Self> {
+        let norm = raw.trim().to_ascii_lowercase();
+        Self::ALL.into_iter().find(|m| m.as_str() == norm)
+    }
+}
+
+/// Optional modality-specific workload dimensions for reproducible benchmarking.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WorkloadSpec {
+    /// Target audio sample rate in Hz (e.g. `16000`, `24000`, `44100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_rate_hz: Option<u32>,
+    /// Target audio clip duration in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_duration_secs: Option<u32>,
+    /// Denoising / rectified-flow solver step count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denoising_steps: Option<u32>,
+    /// Target raster width in pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_width: Option<u32>,
+    /// Target raster height in pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_height: Option<u32>,
+    /// Number of synthesized or segmented video frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_frames: Option<u32>,
+    /// Triplane / marching-cubes voxel grid resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_grid_res: Option<u32>,
+    /// Synthetic or reference sparse graph node count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_nodes: Option<u32>,
+    /// Synthetic or reference sparse graph edge count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_edges: Option<u32>,
+    /// Speculative / MTP draft lookahead token count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculative_draft_k: Option<u32>,
+}
+
+impl WorkloadSpec {
+    /// Validate that every specified domain dimension is strictly positive (`> 0`).
+    ///
+    /// # Errors
+    /// Returns [`SchemaError::InvalidValue`] if any populated dimension equals `0`.
+    pub fn validate(&self) -> Result<(), SchemaError> {
+        for (field, val) in [
+            ("models[].workload.sample_rate_hz", self.sample_rate_hz),
+            (
+                "models[].workload.audio_duration_secs",
+                self.audio_duration_secs,
+            ),
+            ("models[].workload.denoising_steps", self.denoising_steps),
+            ("models[].workload.image_width", self.image_width),
+            ("models[].workload.image_height", self.image_height),
+            ("models[].workload.video_frames", self.video_frames),
+            ("models[].workload.mesh_grid_res", self.mesh_grid_res),
+            ("models[].workload.graph_nodes", self.graph_nodes),
+            ("models[].workload.graph_edges", self.graph_edges),
+            (
+                "models[].workload.speculative_draft_k",
+                self.speculative_draft_k,
+            ),
+        ] {
+            if val == Some(0) {
+                return Err(SchemaError::InvalidValue {
+                    field,
+                    reason: "workload dimensions must be > 0 when specified",
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -283,6 +460,9 @@ pub struct ModelEntry {
     /// Optional runtime IDs exempt from `structural_unsupported_reason`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub structural_unsupported_except_runtimes: Vec<String>,
+    /// Optional modality-specific workload dimensions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload: Option<WorkloadSpec>,
 }
 
 impl ModelEntry {
@@ -359,6 +539,9 @@ impl ModelCatalog {
                     field: "models[].gen_tokens",
                     reason: "gen_tokens must be > 0",
                 });
+            }
+            if let Some(wl) = &model.workload {
+                wl.validate()?;
             }
             if !seen.insert(model.id.clone()) {
                 return Err(SchemaError::DuplicateId {

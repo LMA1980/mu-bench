@@ -335,6 +335,7 @@ mod tests {
             model_id: model_id.to_string(),
             display_name: model_id.to_string(),
             wave: 1,
+            modality: None,
             family: "Test".to_string(),
             architecture: "qwen2".to_string(),
             quantization: "Q4_K_M".to_string(),
@@ -374,6 +375,7 @@ mod tests {
             runtimes: vec![sample_runtime("llama-cpp-upstream", "x100-rvv")],
             models: Vec::new(),
             eval_suite: Vec::new(),
+            modality_eval_suite: Vec::new(),
             results: vec![sample_result(
                 "qwen2.5:0.5b",
                 "llama-cpp-upstream",
@@ -390,7 +392,7 @@ mod tests {
         let prog = sync_batch_progress("2026-12", &config_dir, &tmp, false, false, true).unwrap();
         assert_eq!(prog.state, BatchLifecycleState::Finished);
         assert!(prog.columns.len() >= 8);
-        assert_eq!(prog.rows.len(), 79);
+        assert_eq!(prog.rows.len(), 101);
         assert_eq!(prog.finished_cells, 1);
 
         // Simulate active live campaign: Running + recent timestamp must be preserved.

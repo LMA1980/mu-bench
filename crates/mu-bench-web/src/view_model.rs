@@ -4,9 +4,11 @@ use std::collections::BTreeMap;
 
 use mu_bench_schema::{
     BatchComparison, BatchProgressReport, BatchReport, CellProgressStatus, ComparisonTransition,
-    EvalDatasetItem, FilterState, ProgressCell, ProgressModelRow, ResultStatus, RuntimeBuildRecord,
-    RuntimeColumnProgress, RuntimeModelResult, VerificationMetrics, cmp_model_runtime_key,
-    default_eval_suite,
+    EvalDatasetItem, FilterState, ModalityEvalItem, ModalityPipelineMetrics, ModelModality,
+    ProgressCell, ProgressModelRow, ResultStatus, ReviewArtifactRef, RuntimeBuildRecord,
+    RuntimeColumnProgress, RuntimeModelResult, ThroughputUnit, VerificationMetrics,
+    cmp_model_runtime_key, default_eval_suite, default_modality_eval_suite,
+    validate_artifact_rel_path,
 };
 
 /// Active navigation tab in the benchmark portal.
@@ -15,6 +17,8 @@ pub enum PortalTab {
     /// Stage-split (`Load · Prefill · Compute · Decode`) table & accuracy summary.
     #[default]
     Stages,
+    /// Modality x Runtime/Profile capability coverage, quality & normalized throughput matrix.
+    Capabilities,
     /// Live batch execution progress matrix (`models x runtime/profiles`).
     Progress,
     /// Five-pillar open-source answer accuracy & greedy determinism matrix.
@@ -33,6 +37,7 @@ impl PortalTab {
     pub const fn as_query_str(self) -> &'static str {
         match self {
             Self::Stages => "stages",
+            Self::Capabilities => "capabilities",
             Self::Progress => "progress",
             Self::Accuracy => "accuracy",
             Self::History => "history",
@@ -45,6 +50,7 @@ impl PortalTab {
     #[must_use]
     pub fn from_query_str(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "capabilities" | "matrix" => Self::Capabilities,
             "progress" => Self::Progress,
             "accuracy" | "pillars" => Self::Accuracy,
             "history" => Self::History,
@@ -373,11 +379,305 @@ pub const fn status_badge(status: ResultStatus) -> (&'static str, &'static str) 
         ResultStatus::Supported => ("SUPPORTED", "ok"),
         ResultStatus::UnsupportedArch => ("UNSUPPORTED ARCH", "warn"),
         ResultStatus::UnsupportedQuant => ("UNSUPPORTED QUANT", "warn"),
+        ResultStatus::UnsupportedModality => ("UNSUPPORTED MODALITY", "warn"),
         ResultStatus::MemlockExceeded => ("MEMLOCK LIMIT", "err"),
         ResultStatus::BuildFailed => ("BUILD FAILED", "err"),
         ResultStatus::RuntimeError => ("RUNTIME ERROR", "err"),
         ResultStatus::Skipped => ("SKIPPED", "muted"),
     }
+}
+
+/// Summary cell in the `Modality x Runtime/Profile` capability matrix.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CapabilityMatrixCell {
+    /// Runtime identifier.
+    pub runtime_id: String,
+    /// Hardware profile identifier.
+    pub profile_id: String,
+    /// Count of `Supported` evaluations for this modality and runtime/profile.
+    pub supported_count: usize,
+    /// Total evaluated results for this modality and runtime/profile.
+    pub evaluated_count: usize,
+    /// Mean quality/accuracy score percentage across scored supported cells.
+    pub mean_quality_pct: Option<f64>,
+    /// Median modality-normalized primary throughput.
+    pub median_primary_throughput: Option<f64>,
+    /// Short display label for the primary throughput unit.
+    pub throughput_unit_label: &'static str,
+}
+
+/// Row representing one [`ModelModality`] across all selected runtime/profile columns.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModalityCapabilityRow {
+    /// Target workload modality.
+    pub modality: ModelModality,
+    /// Number of catalog models tagged with this modality (matching wave/search filters).
+    pub catalog_models: usize,
+    /// Per-column coverage summaries aligned with [`CapabilityMatrixView::columns`].
+    pub cells: Vec<CapabilityMatrixCell>,
+}
+
+/// Complete `Modality x Runtime/Profile` capability matrix view model.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CapabilityMatrixView {
+    /// Column tuples: `(runtime_id, display_name, profile_id, profile_display_name)`.
+    pub columns: Vec<(String, String, String, String)>,
+    /// Modality rows present in the report or catalog.
+    pub rows: Vec<ModalityCapabilityRow>,
+}
+
+fn result_matches_search(r: &RuntimeModelResult, q: &str) -> bool {
+    q.is_empty()
+        || r.model_id.to_ascii_lowercase().contains(q)
+        || r.display_name.to_ascii_lowercase().contains(q)
+        || r.architecture.to_ascii_lowercase().contains(q)
+        || r.quantization.to_ascii_lowercase().contains(q)
+        || r.family.to_ascii_lowercase().contains(q)
+}
+
+fn extract_primary_throughput_value(
+    r: &RuntimeModelResult,
+    modality: ModelModality,
+) -> Option<f64> {
+    let stages = r.stages.as_ref()?;
+    if let Some(pipe) = stages.modality_pipeline.as_ref() {
+        if pipe.primary_throughput.mean > 0.0 && pipe.primary_throughput.mean.is_finite() {
+            return Some(pipe.primary_throughput.mean);
+        }
+    }
+    match modality {
+        ModelModality::CausalLm => {
+            let v = stages.decode.decode_tok_per_s.mean;
+            (v > 0.0 && v.is_finite()).then_some(v)
+        }
+        ModelModality::Encoder
+        | ModelModality::TokenClassification
+        | ModelModality::NumericalTensor => stages
+            .compute
+            .items_per_s
+            .filter(|v| *v > 0.0 && v.is_finite()),
+        _ => None,
+    }
+}
+
+/// Compute a `Modality x Runtime/Profile` capability matrix summarizing coverage, quality, and
+/// modality-normalized primary throughput.
+#[must_use]
+pub fn compute_capability_matrix(
+    report: &BatchReport,
+    filter: &FilterState,
+) -> CapabilityMatrixView {
+    let runtimes = filter.filter_runtimes(report);
+    let columns: Vec<(String, String, String, String)> = runtimes
+        .iter()
+        .map(|rt| {
+            (
+                rt.runtime_id.clone(),
+                rt.display_name.clone(),
+                rt.profile_id.clone(),
+                rt.profile_display_name.clone(),
+            )
+        })
+        .collect();
+    let q = filter.search_query.trim().to_ascii_lowercase();
+
+    let mut rows = Vec::new();
+    for modality in ModelModality::ALL {
+        if let Some(fm) = filter.modality {
+            if fm != modality {
+                continue;
+            }
+        }
+        let catalog_models = report
+            .models
+            .iter()
+            .filter(|m| m.modality == modality)
+            .filter(|m| filter.wave.is_none_or(|w| m.wave == w))
+            .filter(|m| {
+                q.is_empty()
+                    || m.id.to_ascii_lowercase().contains(&q)
+                    || m.display_name.to_ascii_lowercase().contains(&q)
+                    || m.architecture.to_ascii_lowercase().contains(&q)
+                    || m.quantization.to_ascii_lowercase().contains(&q)
+                    || m.family.to_ascii_lowercase().contains(&q)
+            })
+            .count();
+        let has_results = report
+            .results
+            .iter()
+            .any(|r| r.resolved_modality(report) == modality);
+        if catalog_models == 0 && !has_results {
+            continue;
+        }
+
+        let unit_label = modality.primary_throughput_unit().label();
+        let cells: Vec<CapabilityMatrixCell> = runtimes
+            .iter()
+            .map(|rt| {
+                let matched: Vec<&RuntimeModelResult> = report
+                    .results
+                    .iter()
+                    .filter(|r| r.runtime_id == rt.runtime_id && r.profile_id == rt.profile_id)
+                    .filter(|r| r.resolved_modality(report) == modality)
+                    .filter(|r| filter.wave.is_none_or(|w| r.wave == w))
+                    .filter(|r| result_matches_search(r, &q))
+                    .collect();
+                let evaluated_count = matched.len();
+                let supported: Vec<&RuntimeModelResult> = matched
+                    .into_iter()
+                    .filter(|r| r.status.is_supported())
+                    .collect();
+                let supported_count = supported.len();
+                let qualities: Vec<f64> = supported
+                    .iter()
+                    .filter_map(|r| {
+                        r.verification
+                            .as_ref()
+                            .and_then(VerificationMetrics::answer_accuracy_pct)
+                    })
+                    .collect();
+                let mean_quality_pct = mean_opt(&qualities);
+                let mut tps: Vec<f64> = supported
+                    .iter()
+                    .filter_map(|r| extract_primary_throughput_value(r, modality))
+                    .collect();
+                let median_primary_throughput = median_opt(&mut tps);
+
+                CapabilityMatrixCell {
+                    runtime_id: rt.runtime_id.clone(),
+                    profile_id: rt.profile_id.clone(),
+                    supported_count,
+                    evaluated_count,
+                    mean_quality_pct,
+                    median_primary_throughput,
+                    throughput_unit_label: unit_label,
+                }
+            })
+            .collect();
+
+        rows.push(ModalityCapabilityRow {
+            modality,
+            catalog_models,
+            cells,
+        });
+    }
+
+    CapabilityMatrixView { columns, rows }
+}
+
+/// Format modality-normalized primary throughput (`value ± std`, `unit`) for non-LLM rows or
+/// rows carrying explicit [`ModalityPipelineMetrics`].
+#[must_use]
+pub fn format_primary_throughput(
+    result: &RuntimeModelResult,
+    modality: ModelModality,
+) -> Option<(String, &'static str)> {
+    let stages = result.stages.as_ref()?;
+    if let Some(pipe) = stages.modality_pipeline.as_ref() {
+        if pipe.primary_throughput.mean > 0.0 && pipe.primary_throughput.mean.is_finite() {
+            return Some((
+                format!(
+                    "{:.2} ± {:.2}",
+                    pipe.primary_throughput.mean, pipe.primary_throughput.stddev
+                ),
+                pipe.primary_unit.label(),
+            ));
+        }
+    }
+    if modality != ModelModality::CausalLm {
+        if let Some(ips) = stages
+            .compute
+            .items_per_s
+            .filter(|v| *v > 0.0 && v.is_finite())
+        {
+            return Some((format!("{ips:.2}"), ThroughputUnit::ItemsPerSec.label()));
+        }
+    }
+    None
+}
+
+/// Format compact pipeline sub-stage timings (`Enc · Solve · Dec · Post · MTP`) for display.
+#[must_use]
+pub fn format_pipeline_sub_stages(pipeline: &ModalityPipelineMetrics) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(v) = pipeline.conditioning_encode_ms.filter(|x| x.is_finite()) {
+        parts.push(format!("Enc {v:.1}ms"));
+    }
+    if let Some(v) = pipeline.iterative_solve_ms.filter(|x| x.is_finite()) {
+        parts.push(format!("Solve {v:.1}ms"));
+    }
+    if let Some(v) = pipeline.synthesis_decode_ms.filter(|x| x.is_finite()) {
+        parts.push(format!("Dec {v:.1}ms"));
+    }
+    if let Some(v) = pipeline.postprocess_sanitize_ms.filter(|x| x.is_finite()) {
+        parts.push(format!("Post {v:.1}ms"));
+    }
+    if let Some(v) = pipeline.speculative_accept_rate.filter(|x| x.is_finite()) {
+        parts.push(format!("MTP {:.0}%", v * 100.0));
+    }
+    if let Some(v) = pipeline.speculative_speedup_x.filter(|x| x.is_finite()) {
+        parts.push(format!("{v:.2}×"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
+/// Validate a batch ID and artifact relative path, returning `/data/batches/<batch_id>/<rel_path>`.
+#[must_use]
+pub fn artifact_data_url(batch_id: &str, rel_path: &str) -> Option<String> {
+    if batch_id.is_empty()
+        || batch_id.contains('/')
+        || batch_id.contains('\\')
+        || batch_id.contains("..")
+        || batch_id.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    if !validate_artifact_rel_path(rel_path) {
+        return None;
+    }
+    Some(format!("/data/batches/{batch_id}/{rel_path}"))
+}
+
+/// Orthographically project bounded 3D preview vertices into SVG coordinates inside `[-88, 88]`.
+#[must_use]
+pub fn project_3d_points_svg(points: &[[f32; 3]], mode: &str) -> Vec<(f32, f32)> {
+    let projected: Vec<(f32, f32)> = points
+        .iter()
+        .take(256)
+        .filter(|p| p[0].is_finite() && p[1].is_finite() && p[2].is_finite())
+        .map(|&[x, y, z]| match mode {
+            "front" => (x, -y),
+            "top" => (x, z),
+            _ => ((x - z) * 0.866_025_4, f32::midpoint(x, z) - y),
+        })
+        .collect();
+    if projected.is_empty() {
+        return Vec::new();
+    }
+
+    let (mut min_x, mut max_x) = (projected[0].0, projected[0].0);
+    let (mut min_y, mut max_y) = (projected[0].1, projected[0].1);
+    for &(px, py) in &projected {
+        min_x = min_x.min(px);
+        max_x = max_x.max(px);
+        min_y = min_y.min(py);
+        max_y = max_y.max(py);
+    }
+    let center_x = f32::midpoint(min_x, max_x);
+    let center_y = f32::midpoint(min_y, max_y);
+    let half_extent = ((max_x - min_x) * 0.5).max((max_y - min_y) * 0.5);
+    if half_extent < 1e-6 {
+        return projected.into_iter().map(|_| (0.0, 0.0)).collect();
+    }
+    let scale = 88.0 / half_extent;
+    projected
+        .into_iter()
+        .map(|(px, py)| ((px - center_x) * scale, (py - center_y) * scale))
+        .collect()
 }
 
 /// Format comparison transition badge text and CSS class suffix.
@@ -556,15 +856,15 @@ pub fn summarize_active_execution(progress: &BatchProgressReport) -> Option<Stri
 }
 
 /// Joined evaluation prompt, expected answer, captured output, and verdict for human review.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EvalReviewRow {
     /// Evaluation item identifier.
     pub id: String,
-    /// Canonical suite identifier (`mmlu_pro`, `gsm8k`, `humaneval`, `ifeval`, `truthfulqa`).
+    /// Canonical suite identifier (`mmlu_pro`, `gsm8k`, `humaneval`, `ifeval`, `truthfulqa`, or modality name).
     pub suite: String,
-    /// Capability pillar category name.
+    /// Capability pillar category or modality label.
     pub category: String,
-    /// Deterministic scoring rule name.
+    /// Deterministic scoring rule or metric name.
     pub scoring_method: String,
     /// Prompt sent to the runtime.
     pub prompt: String,
@@ -574,6 +874,12 @@ pub struct EvalReviewRow {
     pub output: String,
     /// Whether deterministic scoring graded `output` as passing.
     pub passed: bool,
+    /// Optional modality tag for multimodal evaluation items.
+    pub modality: Option<ModelModality>,
+    /// Optional formatted quantitative metric summary (`metric = value (cmp threshold)`).
+    pub metric_summary: Option<String>,
+    /// Optional bounded review sample artifacts stored under the batch directory / S3.
+    pub artifacts: Vec<ReviewArtifactRef>,
 }
 
 /// Return `true` when `result` carries persisted per-item evaluation outputs for human review.
@@ -585,8 +891,8 @@ pub fn has_eval_outputs(result: &RuntimeModelResult) -> bool {
         .is_some_and(|v| !v.items.is_empty())
 }
 
-/// Join a cell's persisted `verification.items` with the batch `eval_suite` (falling back to
-/// the embedded canonical `eval_suite.jsonl` for older or partial snapshots).
+/// Join a cell's persisted `verification.items` with the batch `eval_suite` and `modality_eval_suite`
+/// (falling back to the embedded canonical suites for older or partial snapshots).
 #[must_use]
 pub fn resolve_eval_review_rows(
     report: &BatchReport,
@@ -612,21 +918,88 @@ pub fn resolve_eval_review_rows(
         .map(|item| (item.id.as_str(), item))
         .collect();
 
+    let fallback_mod_suite;
+    let mod_suite_slice: &[ModalityEvalItem] = if report.modality_eval_suite.is_empty() {
+        fallback_mod_suite = default_modality_eval_suite();
+        &fallback_mod_suite
+    } else {
+        &report.modality_eval_suite
+    };
+
+    let mod_by_id: BTreeMap<&str, &ModalityEvalItem> = mod_suite_slice
+        .iter()
+        .map(|item| (item.id.as_str(), item))
+        .collect();
+
     verif
         .items
         .iter()
         .map(|verdict| {
             let meta = by_id.get(verdict.id.as_str()).copied();
+            let mod_meta = mod_by_id.get(verdict.id.as_str()).copied();
+
+            let (suite, category, scoring_method, prompt, expected_answer) = if let Some(m) = meta {
+                (
+                    m.suite.clone(),
+                    m.category.clone(),
+                    m.scoring_method.clone(),
+                    m.prompt.clone(),
+                    m.expected_answer.clone(),
+                )
+            } else if let Some(mm) = mod_meta {
+                let cmp = if mm.lower_is_better { "<=" } else { ">=" };
+                (
+                    mm.modality.as_str().to_string(),
+                    mm.modality.short_label().to_string(),
+                    mm.metric_name.clone(),
+                    mm.prompt.clone(),
+                    format!("{} {cmp} {:.4}", mm.metric_name, mm.pass_threshold),
+                )
+            } else {
+                (
+                    "unknown".to_string(),
+                    "Evaluation".to_string(),
+                    verdict
+                        .metric_name
+                        .clone()
+                        .unwrap_or_else(|| "unknown".to_string()),
+                    String::new(),
+                    String::new(),
+                )
+            };
+
+            let modality = verdict.modality.or_else(|| mod_meta.map(|mm| mm.modality));
+            let metric_summary = match (verdict.metric_name.as_deref(), verdict.metric_value) {
+                (Some(name), Some(val)) if val.is_finite() => {
+                    let thr = verdict
+                        .threshold
+                        .or_else(|| mod_meta.map(|mm| mm.pass_threshold));
+                    if let Some(t) = thr.filter(|x| x.is_finite()) {
+                        let cmp = if mod_meta.is_some_and(|mm| mm.lower_is_better) {
+                            "<="
+                        } else {
+                            ">="
+                        };
+                        Some(format!("{name} = {val:.4} ({cmp} {t:.4})"))
+                    } else {
+                        Some(format!("{name} = {val:.4}"))
+                    }
+                }
+                _ => None,
+            };
+
             EvalReviewRow {
                 id: verdict.id.clone(),
-                suite: meta.map_or_else(|| "unknown".to_string(), |m| m.suite.clone()),
-                category: meta.map_or_else(|| "Evaluation".to_string(), |m| m.category.clone()),
-                scoring_method: meta
-                    .map_or_else(|| "unknown".to_string(), |m| m.scoring_method.clone()),
-                prompt: meta.map_or_else(String::new, |m| m.prompt.clone()),
-                expected_answer: meta.map_or_else(String::new, |m| m.expected_answer.clone()),
+                suite,
+                category,
+                scoring_method,
+                prompt,
+                expected_answer,
                 output: verdict.output.clone(),
                 passed: verdict.passed,
+                modality,
+                metric_summary,
+                artifacts: verdict.artifacts.clone(),
             }
         })
         .collect()
@@ -639,6 +1012,8 @@ pub fn build_challenge_issue_url(
     result: &RuntimeModelResult,
     row: &EvalReviewRow,
 ) -> String {
+    use std::fmt::Write as _;
+
     let verdict_str = if row.passed { "PASS" } else { "FAIL" };
     let title = format!(
         "[Eval Challenge] {}: {} on {} ({}/{}) -> {}",
@@ -649,13 +1024,31 @@ pub fn build_challenge_issue_url(
     } else {
         row.output.as_str()
     };
+    let mut extra_meta = String::new();
+    if let Some(modality) = row.modality {
+        let _ = writeln!(extra_meta, "- **Modality**: `{}`", modality.as_str());
+    }
+    if let Some(metric) = row.metric_summary.as_deref() {
+        let _ = writeln!(extra_meta, "- **Quantitative Metric**: `{metric}`");
+    }
+    if !row.artifacts.is_empty() {
+        let _ = writeln!(extra_meta, "- **Sample Artifacts**:");
+        for art in &row.artifacts {
+            let _ = writeln!(
+                extra_meta,
+                "  - `{}` (`{}`, {} bytes, `sha256:{}`)",
+                art.rel_path, art.mime_type, art.byte_len, art.sha256
+            );
+        }
+    }
     let body = format!(
         "### Evaluation Verdict Challenge\n\n\
          - **Batch**: `{batch_id}`\n\
          - **Model**: `{}` (`{}`, `{}`)\n\
          - **Runtime / Profile**: `{}` / `{}`\n\
          - **Item ID**: `{}` (`{}` · `{}`)\n\
-         - **Current Verdict**: `{verdict_str}`\n\n\
+         - **Current Verdict**: `{verdict_str}`\n\
+         {extra_meta}\n\
          **Prompt**:\n```\n{}\n```\n\n\
          **Expected Answer / Rule** (`{}`):\n```\n{}\n```\n\n\
          **Captured Output**:\n```\n{output_display}\n```\n\n\

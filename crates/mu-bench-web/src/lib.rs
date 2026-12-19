@@ -13,17 +13,20 @@ mod tests {
         BatchComparison, BatchIndex, BatchLifecycleState, BatchProgressReport, BatchReport,
         BatchSummary, CellProgressStatus, ComparisonTransition, ComputeStageMetrics,
         DecodeStageMetrics, EvalDatasetItem, EvalItemVerdict, FilterState, HardwareTargetSummary,
-        LoadStageMetrics, ModelRegressionDelta, PrefillStageMetrics, ProgressCell,
-        ProgressModelRow, ResultStatus, RuntimeBuildRecord, RuntimeColumnProgress,
-        RuntimeModelResult, SourceProvenance, StageSplitMetrics, StatSummary, TechnicalConfig,
+        LoadStageMetrics, ModalityPipelineMetrics, ModelEntry, ModelModality, ModelRegressionDelta,
+        PrefillStageMetrics, ProgressCell, ProgressModelRow, ResultStatus, ReviewArtifactKind,
+        ReviewArtifactRef, RuntimeBuildRecord, RuntimeColumnProgress, RuntimeModelResult,
+        SourceProvenance, StageSplitMetrics, StatSummary, TechnicalConfig, ThroughputUnit,
         VerificationMetrics, WorkflowTiming,
     };
 
     use crate::view_model::{
-        PortalTab, ProgressRowFilter, bar_pct, build_challenge_issue_url, compute_batch_overview,
-        compute_runtime_kpis, filter_comparison, filter_progress_matrix, format_duration_ms,
-        format_pillar_summary, has_eval_outputs, progress_badge, resolve_eval_review_rows,
-        should_refresh_results, status_badge, summarize_active_execution,
+        PortalTab, ProgressRowFilter, artifact_data_url, bar_pct, build_challenge_issue_url,
+        compute_batch_overview, compute_capability_matrix, compute_runtime_kpis, filter_comparison,
+        filter_progress_matrix, format_duration_ms, format_pillar_summary,
+        format_pipeline_sub_stages, format_primary_throughput, has_eval_outputs, progress_badge,
+        project_3d_points_svg, resolve_eval_review_rows, should_refresh_results, status_badge,
+        summarize_active_execution,
     };
 
     fn sample_runtime_and_result() -> (RuntimeBuildRecord, RuntimeModelResult) {
@@ -58,6 +61,7 @@ mod tests {
             architecture: "qwen2".to_string(),
             quantization: "Q4_K_M".to_string(),
             size_gib: 0.5,
+            modality: None,
             runtime_id: "llama-cpp-spacemit".to_string(),
             profile_id: "hmp-ime2".to_string(),
             status: ResultStatus::Supported,
@@ -82,6 +86,7 @@ mod tests {
                     tpot_ms: StatSummary::from_samples(&[25.0]),
                     decode_tok_per_s: StatSummary::from_samples(&[40.0]),
                 },
+                modality_pipeline: None,
             }),
             verification: Some(VerificationMetrics {
                 repeats: 3,
@@ -113,6 +118,7 @@ mod tests {
             runtimes: vec![rt],
             models: Vec::new(),
             eval_suite: Vec::new(),
+            modality_eval_suite: Vec::new(),
             results: vec![res.clone()],
         };
         let index = BatchIndex {
@@ -354,8 +360,6 @@ mod tests {
 
     #[test]
     fn runtime_kpi_uses_evaluated_count_and_live_refresh_helpers_work_under_miri() {
-        use mu_bench_schema::ModelEntry;
-
         let (rt, res_ok) = sample_runtime_and_result();
         let mut res_err = res_ok.clone();
         res_err.model_id = "m2".to_string();
@@ -379,12 +383,13 @@ mod tests {
                 upstream_hf_repo: String::new(),
                 ollama_tag: None,
                 source_license: "MIT".to_string(),
-                modality: mu_bench_schema::ModelModality::CausalLm,
+                modality: ModelModality::CausalLm,
                 default_n_ctx: 2048,
                 prompt_tokens: vec![128],
                 gen_tokens: 64,
                 structural_unsupported_reason: None,
                 structural_unsupported_except_runtimes: Vec::new(),
+                workload: None,
             })
             .collect();
 
@@ -396,6 +401,7 @@ mod tests {
             runtimes: vec![rt],
             models,
             eval_suite: Vec::new(),
+            modality_eval_suite: Vec::new(),
             results: vec![res_ok, res_err],
         };
         let mut filter = FilterState::default();
@@ -431,11 +437,13 @@ mod tests {
                 id: "mmlu_pro_stem_001".to_string(),
                 output: "Option (D)".to_string(),
                 passed: true,
+                ..EvalItemVerdict::default()
             },
             EvalItemVerdict {
                 id: "ifeval_inst_001".to_string(),
                 output: "Vector.".to_string(),
                 passed: false,
+                ..EvalItemVerdict::default()
             },
         ];
         assert!(has_eval_outputs(&res));
@@ -449,6 +457,7 @@ mod tests {
             runtimes: vec![rt.clone()],
             models: Vec::new(),
             eval_suite: Vec::new(),
+            modality_eval_suite: Vec::new(),
             results: vec![res.clone()],
         };
         let rows_fb = resolve_eval_review_rows(&report_fallback, &res);
@@ -482,5 +491,146 @@ mod tests {
         assert!(url.contains("ifeval_inst_001"));
         assert!(url.contains("rescore-batch"));
         assert!(url.contains("Vector."));
+    }
+
+    fn sample_svg_batch_report() -> (BatchReport, RuntimeModelResult) {
+        let (rt, mut res_svg) = sample_runtime_and_result();
+        res_svg.model_id = "starvector-1b".to_string();
+        res_svg.display_name = "StarVector-1B".to_string();
+        res_svg.modality = Some(ModelModality::TextToGraphicVector);
+        res_svg.stages.as_mut().unwrap().modality_pipeline = Some(ModalityPipelineMetrics {
+            primary_unit: ThroughputUnit::StepsPerSec,
+            primary_throughput: StatSummary::from_samples(&[2.5]),
+            conditioning_encode_ms: Some(120.0),
+            iterative_solve_ms: Some(800.0),
+            synthesis_decode_ms: Some(45.0),
+            postprocess_sanitize_ms: Some(3.0),
+            speculative_accept_rate: Some(0.75),
+            speculative_speedup_x: Some(1.6),
+        });
+        res_svg.verification.as_mut().unwrap().items = vec![EvalItemVerdict {
+            id: "svg_icon_001".to_string(),
+            output: "<svg><rect/></svg>".to_string(),
+            passed: true,
+            modality: Some(ModelModality::TextToGraphicVector),
+            metric_name: Some("svg_safe".to_string()),
+            metric_value: Some(1.0),
+            threshold: Some(1.0),
+            artifacts: vec![ReviewArtifactRef {
+                kind: ReviewArtifactKind::Svg,
+                rel_path: "artifacts/rt/svg_icon_001.svg".to_string(),
+                mime_type: "image/svg+xml".to_string(),
+                sha256: "deadbeef01234567".to_string(),
+                byte_len: 128,
+                caption: Some("Vector icon".to_string()),
+                boxes: Vec::new(),
+                preview_points_3d: Vec::new(),
+            }],
+        }];
+        let mut res_3d = res_svg.clone();
+        res_3d.model_id = "triposr".to_string();
+        res_3d.display_name = "TripoSR".to_string();
+        res_3d.modality = Some(ModelModality::Geometry3d);
+        res_3d.status = ResultStatus::UnsupportedModality;
+        let report = BatchReport {
+            schema_version: "1.0.0".to_string(),
+            batch_id: "2026-12".to_string(),
+            generated_at_utc: "2026-12-19T00:00:00Z".to_string(),
+            hardware_target: HardwareTargetSummary::default(),
+            runtimes: vec![rt],
+            models: Vec::new(),
+            eval_suite: Vec::new(),
+            modality_eval_suite: Vec::new(),
+            results: vec![res_svg.clone(), res_3d],
+        };
+        (report, res_svg)
+    }
+
+    #[test]
+    fn multimodal_capability_matrix_and_pipeline_formatting_work_under_miri() {
+        assert_eq!(
+            PortalTab::from_query_str("capabilities"),
+            PortalTab::Capabilities
+        );
+        assert_eq!(PortalTab::from_query_str("matrix"), PortalTab::Capabilities);
+        assert_eq!(PortalTab::Capabilities.as_query_str(), "capabilities");
+        assert_eq!(
+            status_badge(ResultStatus::UnsupportedModality),
+            ("UNSUPPORTED MODALITY", "warn")
+        );
+
+        let (report, res_svg) = sample_svg_batch_report();
+        let mut filter = FilterState::default();
+        filter
+            .selected_runtimes
+            .insert("llama-cpp-spacemit".to_string());
+
+        let matrix = compute_capability_matrix(&report, &filter);
+        assert_eq!(matrix.columns.len(), 1);
+        assert_eq!(matrix.rows.len(), 2);
+        let svg_row = matrix
+            .rows
+            .iter()
+            .find(|r| r.modality == ModelModality::TextToGraphicVector)
+            .expect("svg row");
+        assert_eq!(svg_row.cells[0].supported_count, 1);
+        assert_eq!(svg_row.cells[0].evaluated_count, 1);
+        assert_eq!(svg_row.cells[0].median_primary_throughput, Some(2.5));
+
+        let (tp_val, tp_unit) =
+            format_primary_throughput(&res_svg, ModelModality::TextToGraphicVector)
+                .expect("primary tp");
+        assert!(tp_val.starts_with("2.50"));
+        assert_eq!(tp_unit, "steps/s");
+
+        let sub = format_pipeline_sub_stages(
+            res_svg
+                .stages
+                .as_ref()
+                .unwrap()
+                .modality_pipeline
+                .as_ref()
+                .unwrap(),
+        )
+        .expect("sub stages");
+        assert!(sub.contains("Enc 120.0ms"));
+        assert!(sub.contains("MTP 75%"));
+
+        let rows = resolve_eval_review_rows(&report, &res_svg);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].modality, Some(ModelModality::TextToGraphicVector));
+        assert!(
+            rows[0]
+                .metric_summary
+                .as_deref()
+                .unwrap()
+                .contains("svg_safe")
+        );
+        let challenge = build_challenge_issue_url("2026-12", &res_svg, &rows[0]);
+        assert!(challenge.contains("deadbeef01234567"));
+        assert!(challenge.contains("text_to_graphic_vector"));
+    }
+
+    #[test]
+    fn artifact_urls_and_3d_projection_work_under_miri() {
+        assert_eq!(
+            artifact_data_url("2026-12", "artifacts/rt/sample.svg"),
+            Some("/data/batches/2026-12/artifacts/rt/sample.svg".to_string())
+        );
+        assert_eq!(
+            artifact_data_url("2026-12", "artifacts/../secret.svg"),
+            None
+        );
+        assert_eq!(artifact_data_url("../evil", "artifacts/a.svg"), None);
+
+        let pts = vec![[-1.0, -1.0, -1.0], [1.0, 2.0, 1.0], [0.0, 0.5, -0.5]];
+        for mode in ["iso", "front", "top"] {
+            let proj = project_3d_points_svg(&pts, mode);
+            assert_eq!(proj.len(), 3);
+            for (u, v) in proj {
+                assert!((-88.1..=88.1).contains(&u));
+                assert!((-88.1..=88.1).contains(&v));
+            }
+        }
     }
 }
