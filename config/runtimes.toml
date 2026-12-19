@@ -21,7 +21,7 @@ cpu_affinity_mask = "0x00FF"
 threads = 8
 vlen_bits = 256
 ime_matrix = false
-runtime_flags = ["--cluster", "x100", "--cores", "0x00FF", "--ime", "off", "--threads", "8", "--coord", "rayon"]
+runtime_flags = ["--cluster", "x100", "--cores", "0x00FF", "--ime", "off", "--threads", "8", "--coord", "rayon", "--no-mlock"]
 
 [[runtimes.profiles]]
 id = "a100-ime"
@@ -31,7 +31,7 @@ cpu_affinity_mask = "0xFF00"
 threads = 8
 vlen_bits = 1024
 ime_matrix = true
-runtime_flags = ["--cluster", "a100", "--ime", "on", "--threads", "8", "--coord", "rayon"]
+runtime_flags = ["--cluster", "a100", "--ime", "on", "--threads", "8", "--coord", "rayon", "--no-mlock"]
 
 [[runtimes.profiles]]
 id = "both-phase-split"
@@ -41,7 +41,7 @@ cpu_affinity_mask = "0xFFFF"
 threads = 16
 vlen_bits = 1024
 ime_matrix = true
-runtime_flags = ["--phase-policy", "a100-prefill-x100-decode", "--cores", "0xFFFF", "--threads", "16", "--ime", "on", "--coord", "rayon"]
+runtime_flags = ["--phase-policy", "a100-prefill-x100-decode", "--cores", "0xFFFF", "--threads", "16", "--ime", "on", "--coord", "rayon", "--no-mlock"]
 
 [[runtimes.companion_repos]]
 name = "jero-core"

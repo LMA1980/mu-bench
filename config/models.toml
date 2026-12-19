@@ -18,6 +18,7 @@ default_n_ctx = 2048
 prompt_tokens = [128, 512]
 gen_tokens = 64
 structural_unsupported_reason = "109B MoE Q4_K_M (~65 GiB) exceeds SpacemiT K3 32 GiB physical LPDDR5 and 28 GiB bounded RLIMIT_MEMLOCK ceiling"
+structural_unsupported_except_runtimes = ["jero-engine"]
 
 [[models]]
 id = "prompt-guard-86m"
@@ -26,17 +27,18 @@ wave = 1
 family = "Security & Guardrails"
 architecture = "deberta-v3"
 quantization = "F16"
-format = "GGUF"
+format = "SafeTensors"
 size_gib = 0.00
 active_params_b = 0.086
-checkpoint_filename = "prompt-guard-86m.gguf"
-upstream_hf_repo = ""
+checkpoint_filename = "prompt-guard-86m.safetensors"
+upstream_hf_repo = "meta-llama/Prompt-Guard-86M"
 source_license = "Upstream"
 modality = "encoder"
 default_n_ctx = 2048
 prompt_tokens = [128, 512]
 gen_tokens = 64
 structural_unsupported_reason = "Disentangled relative-attention sequence classification head without causal token-generation GGUF graph"
+structural_unsupported_except_runtimes = ["jero-engine"]
 
 [[models]]
 id = "ibm-granite-ttm-r2"
@@ -49,13 +51,14 @@ format = "SafeTensors"
 size_gib = 0.00
 active_params_b = 1.000
 checkpoint_filename = "ibm-granite-ttm-r2.safetensors"
-upstream_hf_repo = ""
+upstream_hf_repo = "ibm-granite/granite-timeseries-ttm-r2"
 source_license = "Upstream"
 modality = "numerical_tensor"
 default_n_ctx = 2048
 prompt_tokens = [128, 512]
 gen_tokens = 64
 structural_unsupported_reason = "Multivariate float32 time-series MLP-Mixer SafeTensors checkpoint; requires numerical tensor ingestion (not causal LLM GGUF)"
+structural_unsupported_except_runtimes = ["jero-engine"]
 
 [[models]]
 id = "prior-labs-tabpfn-v2"
@@ -68,13 +71,14 @@ format = "SafeTensors"
 size_gib = 0.00
 active_params_b = 1.000
 checkpoint_filename = "prior-labs-tabpfn-v2.safetensors"
-upstream_hf_repo = ""
+upstream_hf_repo = "Prior-Labs/TabPFN-v2-clf"
 source_license = "Upstream"
 modality = "numerical_tensor"
 default_n_ctx = 2048
 prompt_tokens = [128, 512]
 gen_tokens = 64
 structural_unsupported_reason = "Two-axis sample/feature tabular Prior-Data Fitted Network checkpoint; not supported by causal text GGUF runtimes"
+structural_unsupported_except_runtimes = ["jero-engine"]
 
 [[models]]
 id = "qwen4:35b-a3b-q4_K_M"
@@ -95,6 +99,7 @@ default_n_ctx = 2048
 prompt_tokens = [128, 512]
 gen_tokens = 64
 structural_unsupported_reason = "35B MoE + 20B Engram + 2B MTP Q4_K_M (~30.6-36 GiB) exceeds SpacemiT K3 28 GiB bounded RLIMIT_MEMLOCK ceiling and 32 GiB physical LPDDR5 headroom"
+structural_unsupported_except_runtimes = ["jero-engine"]
 
 [[models]]
 id = "molmo3:8b-nvfp4"
@@ -114,6 +119,7 @@ default_n_ctx = 2048
 prompt_tokens = [128, 512]
 gen_tokens = 64
 structural_unsupported_reason = "Published exclusively as split NVFP4 SafeTensors tensor layers on Ollama; no causal text GGUF checkpoint available"
+structural_unsupported_except_runtimes = ["jero-engine"]
 
 [[models]]
 id = "qwen2.5:0.5b"

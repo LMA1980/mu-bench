@@ -1022,7 +1022,9 @@ fn static_refusal_cell(
             .with_summed_total(),
         });
     }
-    if let Some(reason) = &model.structural_unsupported_reason {
+    if model.is_structurally_unsupported_for(&prep.rt.id)
+        && let Some(reason) = &model.structural_unsupported_reason
+    {
         let st = if reason.to_ascii_lowercase().contains("memlock") {
             ResultStatus::MemlockExceeded
         } else {
@@ -1676,6 +1678,8 @@ fn run_workflow_step(
             .env("MU_BENCH_MODEL_PATH", model_path)
             .env("MU_BENCH_MODEL_ARCH", &m.architecture)
             .env("MU_BENCH_MODEL_QUANT", &m.quantization)
+            .env("MU_BENCH_MODEL_FORMAT", &m.format)
+            .env("MU_BENCH_MODALITY", m.modality.as_str())
             .env("MU_BENCH_N_CTX", m.default_n_ctx.to_string())
             .env("MU_BENCH_PROMPT_TOKENS", prompt_tok.to_string())
             .env("MU_BENCH_GEN_TOKENS", m.gen_tokens.to_string())

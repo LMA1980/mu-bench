@@ -384,6 +384,7 @@ mod tests {
                 prompt_tokens: vec![128],
                 gen_tokens: 64,
                 structural_unsupported_reason: None,
+                structural_unsupported_except_runtimes: Vec::new(),
             })
             .collect();
 
