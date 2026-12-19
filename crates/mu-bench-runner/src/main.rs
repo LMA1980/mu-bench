@@ -455,4 +455,161 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn jero_engine_workflow_measure_causal_and_non_causal() {
+        use std::fs;
+        use std::process::Command;
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let wf_path = repo_root.join("runtimes/jero-engine/workflow.sh");
+
+        let tmp =
+            std::env::temp_dir().join(format!("mu_bench_jero_measure_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let (stage_bin, out_dir) = (tmp.join("stage/bin"), tmp.join("out"));
+        let (src_dir, build_dir) = (tmp.join("src"), tmp.join("build"));
+        for d in [&stage_bin, &out_dir, &src_dir, &build_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let run_measure = |payload: serde_json::Value| -> serde_json::Value {
+            fs::write(out_dir.join("raw_exec.json"), payload.to_string()).unwrap();
+            let status = Command::new("bash")
+                .arg(&wf_path)
+                .arg("measure")
+                .env("MU_BENCH_SRC_DIR", &src_dir)
+                .env("MU_BENCH_BUILD_DIR", &build_dir)
+                .env("MU_BENCH_STAGE_DIR", tmp.join("stage"))
+                .env("MU_BENCH_OUT_DIR", &out_dir)
+                .env("MU_BENCH_SIZE_GIB", "0.5")
+                .env("MU_BENCH_ACTIVE_PARAMS_B", "0.5")
+                .status()
+                .expect("run jero-engine measure");
+            assert!(status.success(), "measure failed: {status}");
+            serde_json::from_str(&fs::read_to_string(out_dir.join("stage_metrics.json")).unwrap())
+                .unwrap()
+        };
+
+        let cm = run_measure(serde_json::json!({
+            "exit_code": 0, "peak_rss_mib": 128.5, "stderr": "",
+            "payload": {
+                "load_ms": 42.0, "prompt_tokens": 64, "generated_tokens": 32,
+                "repeat_count": 3, "determinism_verified": true, "token_digest": "abc123",
+                "statistics": {
+                    "ttft_ms": {"mean": 120.0, "stddev": 2.0, "min": 118.0, "max": 122.0, "median": 120.0},
+                    "prefill_tokens_per_sec": {"mean": 50.0, "stddev": 1.0, "min": 49.0, "max": 51.0, "median": 50.0},
+                    "decode_tokens_per_sec": {"mean": 10.0, "stddev": 0.5, "min": 9.5, "max": 10.5, "median": 10.0}
+                }
+            }
+        }));
+        assert_eq!(cm["status"], "supported");
+        assert_eq!(cm["verification"]["deterministic"], true);
+        assert_eq!(cm["stages"]["prefill"]["prefill_tok_per_s"]["mean"], 50.0);
+        assert_eq!(cm["stages"]["decode"]["decode_tok_per_s"]["mean"], 10.0);
+        assert!(cm["stages"]["compute"]["encode_latency_ms"].is_null());
+
+        let ncm = run_measure(serde_json::json!({
+            "exit_code": 0, "peak_rss_mib": 24.0, "stderr": "",
+            "payload": {
+                "non_causal": true, "load_ms": 5.0, "prompt_tokens": 512,
+                "generated_tokens": 0, "prefill_latency_ms": 20.0, "repeat_count": 3,
+                "determinism_verified": true,
+                "statistics": {
+                    "ttft_ms": {"mean": 20.0, "stddev": 0.5},
+                    "prefill_tokens_per_sec": {"mean": 25600.0, "stddev": 100.0},
+                    "decode_tokens_per_sec": {"mean": 0.0, "stddev": 0.0}
+                }
+            }
+        }));
+        assert_eq!(ncm["status"], "supported");
+        assert_eq!(ncm["stages"]["compute"]["encode_latency_ms"], 20.0);
+        assert_eq!(ncm["stages"]["compute"]["items_per_s"], 50.0);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn jero_engine_workflow_eval_guards() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let wf_path = repo_root.join("runtimes/jero-engine/workflow.sh");
+        let tmp =
+            std::env::temp_dir().join(format!("mu_bench_jero_eval_guard_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let (stage_bin, out_dir) = (tmp.join("stage/bin"), tmp.join("out"));
+        let (src_dir, build_dir) = (tmp.join("src"), tmp.join("build"));
+        for d in [&stage_bin, &out_dir, &src_dir, &build_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let model_path = tmp.join("dummy.gguf");
+        let ds_path = tmp.join("eval.jsonl");
+        let args_log = tmp.join("diag_args.log");
+        fs::write(&model_path, b"GGUF").unwrap();
+        fs::write(
+            &ds_path,
+            "{\"id\":\"1\",\"prompt\":\"hi\",\"expected\":\"hi\"}\n",
+        )
+        .unwrap();
+        let mock_bin = stage_bin.join("jero-diag");
+        fs::write(
+            &mock_bin,
+            format!(
+                "#!/usr/bin/env bash\necho \"$*\" >> \"{}\"\nprintf '{{\"load_ms\":1.0,\"determinism_verified\":true,\"statistics\":{{\"prefill_tokens_per_sec\":{{\"mean\":10.0}},\"decode_tokens_per_sec\":{{\"mean\":5.0}}}}}}\\n'\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&mock_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_bin, perms).unwrap();
+
+        let run_case = |extra: &[(&str, &str)]| -> Vec<String> {
+            let _ = fs::remove_file(&args_log);
+            let mut cmd = Command::new("bash");
+            cmd.arg(&wf_path)
+                .arg("execute")
+                .env("MU_BENCH_SRC_DIR", &src_dir)
+                .env("MU_BENCH_BUILD_DIR", &build_dir)
+                .env("MU_BENCH_STAGE_DIR", tmp.join("stage"))
+                .env("MU_BENCH_OUT_DIR", &out_dir)
+                .env("MU_BENCH_MODEL_PATH", &model_path)
+                .env("MU_BENCH_EVAL_DATASET", &ds_path)
+                .env("MU_BENCH_MODALITY", "causal_lm")
+                .env("MU_BENCH_AI_PIN", "");
+            for (k, v) in extra {
+                cmd.env(k, v);
+            }
+            assert!(cmd.status().expect("run execute").success());
+            fs::read_to_string(&args_log)
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        };
+
+        let skipped = run_case(&[("MU_BENCH_SKIP_EVAL", "1")]);
+        assert_eq!(skipped.len(), 1, "expected 1 call: {skipped:?}");
+        assert!(!skipped[0].contains("--eval-suite"), "{skipped:?}");
+
+        let def = run_case(&[("MU_BENCH_EVAL_TIMEOUT_SECS", "10")]);
+        assert_eq!(def.len(), 2, "expected bench + bounded eval: {def:?}");
+        assert!(!def[0].contains("--eval-suite"), "{def:?}");
+        assert!(def[1].contains("--eval-suite all"), "{def:?}");
+
+        let single = run_case(&[("MU_BENCH_SINGLE_LOAD_EVAL", "1")]);
+        assert!(single[0].contains("--eval-suite all"), "{single:?}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
