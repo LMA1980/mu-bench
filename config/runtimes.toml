@@ -15,13 +15,13 @@ compile_flags = ["RUSTFLAGS=-C target-feature=+v", "cargo build --release -p jer
 
 [[runtimes.profiles]]
 id = "x100-rvv"
-display_name = "Cluster 0 X100 (RVV 1.0, 6T)"
+display_name = "Cluster 0 X100 (RVV 1.0, 8T)"
 cpu_cluster = "X100"
-cpu_affinity_mask = "0x003F"
-threads = 6
+cpu_affinity_mask = "0x00FF"
+threads = 8
 vlen_bits = 256
 ime_matrix = false
-runtime_flags = ["--cluster", "x100", "--ime", "off", "--threads", "6", "--coord", "rayon"]
+runtime_flags = ["--cluster", "x100", "--cores", "0x00FF", "--ime", "off", "--threads", "8", "--coord", "rayon"]
 
 [[runtimes.profiles]]
 id = "a100-ime"
@@ -37,11 +37,11 @@ runtime_flags = ["--cluster", "a100", "--ime", "on", "--threads", "8", "--coord"
 id = "both-phase-split"
 display_name = "Cross-Cluster Phase Split (A100 Prefill / X100 Decode)"
 cpu_cluster = "X100+A100"
-cpu_affinity_mask = "0xFF3F"
-threads = 14
+cpu_affinity_mask = "0xFFFF"
+threads = 16
 vlen_bits = 1024
 ime_matrix = true
-runtime_flags = ["--phase-policy", "a100-prefill-x100-decode", "--ime", "on", "--coord", "rayon"]
+runtime_flags = ["--phase-policy", "a100-prefill-x100-decode", "--cores", "0xFFFF", "--threads", "16", "--ime", "on", "--coord", "rayon"]
 
 [[runtimes.companion_repos]]
 name = "jero-core"
