@@ -59,6 +59,15 @@ PY
 
     PROMPT_STR="$(python3 -c 'import os; n=max(16, int(os.environ.get("MU_BENCH_PROMPT_TOKENS","128")) // 2); print(" ".join(["RISC-V vector inference"] * max(4, n // 3)))')"
     REPEATS="$(( ${MU_BENCH_REPEATS:-3} < 3 ? 3 : ${MU_BENCH_REPEATS:-3} ))"
+    export MU_BENCH_EXEC_TIMEOUT_SECS="${MU_BENCH_EXEC_TIMEOUT_SECS:-3600}"
+    MODALITY="${MU_BENCH_MODALITY:-causal_lm}"
+
+    EXTRA_EVAL_ARGS=()
+    SINGLE_LOAD_EVAL="false"
+    if [[ "${MODALITY}" == "causal_lm" && -n "${MU_BENCH_EVAL_DATASET:-}" && -f "${MU_BENCH_EVAL_DATASET}" ]]; then
+      EXTRA_EVAL_ARGS+=(--eval-suite all --eval-dataset "${MU_BENCH_EVAL_DATASET}" --export-eval "${OUT_DIR}/jero_eval.json")
+      SINGLE_LOAD_EVAL="true"
+    fi
 
     set +e
     rm -f "${OUT_DIR}/jero_eval.json" "${OUT_DIR}/jero_eval_stderr.log" "${OUT_DIR}/eval_responses.json" "${OUT_DIR}/verification.json" "${OUT_DIR}/jero_serve_eval.log"
@@ -70,6 +79,7 @@ PY
       --max-tokens "${MU_BENCH_GEN_TOKENS:-64}" \
       --repeat "${REPEATS}" \
       --raw-prompt --ignore-eos --json \
+      "${EXTRA_EVAL_ARGS[@]}" \
       "${FLAGS[@]}" > "${OUT_DIR}/jero_diag_stdout.json" 2> "${OUT_DIR}/jero_diag_stderr.log"
     RC=$?
     python3 - "${RC}" "${OUT_DIR}/jero_diag_stdout.json" "${OUT_DIR}/jero_diag_stderr.log" "${OUT_DIR}/time_v.log" "${OUT_DIR}/raw_exec.json" <<'PY'
@@ -93,9 +103,9 @@ if stdout_p.is_file() and stdout_p.read_text(encoding="utf-8", errors="replace")
         payload = None
 out_p.write_text(json.dumps({"exit_code": rc, "peak_rss_mib": rss_kb / 1024.0, "payload": payload, "stderr": err}, indent=2), encoding="utf-8")
 PY
-    if [[ "${RC}" -eq 0 && -n "${MU_BENCH_EVAL_DATASET:-}" && -f "${MU_BENCH_EVAL_DATASET}" ]]; then
+    if [[ "${RC}" -eq 0 && "${MODALITY}" == "causal_lm" && -n "${MU_BENCH_EVAL_DATASET:-}" && -f "${MU_BENCH_EVAL_DATASET}" && ! -s "${OUT_DIR}/jero_eval.json" ]]; then
       EVAL_TIMEOUT="${MU_BENCH_EVAL_TIMEOUT_SECS:-300}"
-      if [[ -n "${MU_BENCH_AI_PIN:-}" && -x "${MU_BENCH_AI_PIN}" ]]; then
+      if [[ "${SINGLE_LOAD_EVAL}" != "true" && -n "${MU_BENCH_AI_PIN:-}" && -x "${MU_BENCH_AI_PIN}" ]]; then
         python3 - "${MODEL_FILE}" "${STAGE_DIR}/bin/jero-diag" "${MU_BENCH_EVAL_DATASET}" "${OUT_DIR}" "${EVAL_TIMEOUT}" "${FLAGS[@]}" <<'PY' || true
 import json, os, pathlib, signal, socket, subprocess, sys, time, urllib.request
 
@@ -193,7 +203,7 @@ PY
             --out "${OUT_DIR}/verification.json" || true
         fi
       fi
-      if [[ ! -s "${OUT_DIR}/verification.json" ]]; then
+      if [[ ! -s "${OUT_DIR}/verification.json" && ! -s "${OUT_DIR}/jero_eval.json" ]]; then
         if command -v timeout >/dev/null 2>&1; then
           timeout --signal=TERM --kill-after=15s "${EVAL_TIMEOUT}" \
             "${STAGE_DIR}/bin/jero-diag" \
@@ -266,7 +276,19 @@ pref_mean = float(pref_s.get("mean", payload.get("prefill_tok_per_s_mean", paylo
 pref_std = float(pref_s.get("stddev", payload.get("prefill_tok_per_s_std", 0.0)))
 dec_mean = float(dec_s.get("mean", payload.get("decode_tok_per_s_mean", payload.get("decode_tps", 0.0))))
 dec_std = float(dec_s.get("stddev", payload.get("decode_tok_per_s_std", 0.0)))
-load_ms = float(payload.get("load_ms_mean", payload.get("mlock_ms", 0.0)))
+load_ms = float(payload.get("load_ms_mean", payload.get("load_ms", payload.get("mlock_ms", 0.0))))
+encode_latency_ms = payload.get("encode_latency_ms")
+if encode_latency_ms is None and isinstance(stats.get("encode_latency_ms"), dict):
+    encode_latency_ms = stats["encode_latency_ms"].get("mean")
+items_per_s = payload.get("items_per_s")
+if items_per_s is None and isinstance(stats.get("items_per_s"), dict):
+    items_per_s = stats["items_per_s"].get("mean")
+if encode_latency_ms is None and pref_ms > 0 and payload.get("non_causal"):
+    encode_latency_ms = pref_ms
+if items_per_s is None and encode_latency_ms and float(encode_latency_ms) > 0:
+    items_per_s = 1000.0 / float(encode_latency_ms)
+encode_latency_ms = float(encode_latency_ms) if encode_latency_ms is not None else None
+items_per_s = float(items_per_s) if items_per_s is not None else None
 rss_mib = float(raw.get("peak_rss_mib") or payload.get("peak_rss_mib", 0.0))
 det = bool(payload.get("determinism_verified", False))
 digest = payload.get("token_digest")
@@ -346,7 +368,7 @@ doc = {
     "stages": {
         "load": {"load_ms": stat(load_ms), "repack_ms": None, "weights_mib": size_gib * 1024.0, "peak_rss_mib": rss_mib},
         "prefill": {"prompt_tokens": p_actual, "ttft_ms": stat(ttft_mean, ttft_std, ttft_s), "prefill_ms": stat(pref_ms), "prefill_tok_per_s": stat(pref_mean, pref_std, pref_s)},
-        "compute": {"forward_ms_per_token": tpot, "effective_mem_bw_gbps": bw, "estimated_gops": gops, "encode_latency_ms": None, "items_per_s": None},
+        "compute": {"forward_ms_per_token": tpot, "effective_mem_bw_gbps": bw, "estimated_gops": gops, "encode_latency_ms": encode_latency_ms, "items_per_s": items_per_s},
         "decode": {"generated_tokens": g_actual, "decode_ms": stat(dec_ms), "tpot_ms": stat(tpot), "decode_tok_per_s": stat(dec_mean, dec_std, dec_s)},
     },
     "verification": verif,

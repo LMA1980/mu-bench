@@ -214,7 +214,9 @@ pub fn parse_benchmarks_markdown(
                     verification,
                     run_timing: WorkflowTiming::default(),
                 });
-            } else if let Some(reason) = &model.structural_unsupported_reason {
+            } else if model.is_structurally_unsupported_for(&rt.runtime_id)
+                && let Some(reason) = &model.structural_unsupported_reason
+            {
                 let status = if reason.contains("Memlock") || reason.contains("memlock") {
                     ResultStatus::MemlockExceeded
                 } else {

@@ -217,6 +217,18 @@ pub enum ModelModality {
     NumericalTensor,
 }
 
+impl ModelModality {
+    /// Return the canonical `snake_case` modality identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CausalLm => "causal_lm",
+            Self::Encoder => "encoder",
+            Self::NumericalTensor => "numerical_tensor",
+        }
+    }
+}
+
 /// Editable benchmark model entry in `config/models.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelEntry {
@@ -268,6 +280,21 @@ pub struct ModelEntry {
     /// Optional structural refusal note (e.g. exceeds 28 GiB memlock ceiling).
     #[serde(default)]
     pub structural_unsupported_reason: Option<String>,
+    /// Optional runtime IDs exempt from `structural_unsupported_reason`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub structural_unsupported_except_runtimes: Vec<String>,
+}
+
+impl ModelEntry {
+    /// Return `true` when `structural_unsupported_reason` applies to `runtime_id`.
+    #[must_use]
+    pub fn is_structurally_unsupported_for(&self, runtime_id: &str) -> bool {
+        self.structural_unsupported_reason.is_some()
+            && !self
+                .structural_unsupported_except_runtimes
+                .iter()
+                .any(|exempt| exempt.eq_ignore_ascii_case(runtime_id))
+    }
 }
 
 /// Root configuration document loaded from `config/models.toml`.
@@ -362,4 +389,90 @@ fn default_prompt_tokens() -> Vec<u32> {
 
 const fn default_gen_tokens() -> u32 {
     64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn structural_unsupported_except_runtimes_backward_compat_and_matching() {
+        let legacy_json = r#"{
+            "id": "legacy-model",
+            "display_name": "Legacy Model",
+            "wave": 1,
+            "family": "Test",
+            "architecture": "llama4",
+            "quantization": "Q4_K_M",
+            "structural_unsupported_reason": "exceeds memlock"
+        }"#;
+        let entry: ModelEntry = serde_json::from_str(legacy_json).expect("legacy json parses");
+        assert_eq!(
+            entry.structural_unsupported_except_runtimes,
+            Vec::<String>::new()
+        );
+        assert!(entry.is_structurally_unsupported_for("jero-engine"));
+        assert!(entry.is_structurally_unsupported_for("llama-cpp-upstream"));
+
+        let exempted_json = r#"{
+            "id": "exempt-model",
+            "display_name": "Exempt Model",
+            "wave": 1,
+            "family": "Test",
+            "architecture": "qwen4exp",
+            "quantization": "Q4_K_M",
+            "structural_unsupported_reason": "exceeds memlock",
+            "structural_unsupported_except_runtimes": ["jero-engine"]
+        }"#;
+        let ex: ModelEntry = serde_json::from_str(exempted_json).expect("exempt json parses");
+        assert!(!ex.is_structurally_unsupported_for("jero-engine"));
+        assert!(!ex.is_structurally_unsupported_for("JERO-ENGINE"));
+        assert!(ex.is_structurally_unsupported_for("llama-cpp-upstream"));
+        assert!(ex.is_structurally_unsupported_for("ollama-upstream"));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn repo_configs_have_no_mlock_and_jero_engine_exemptions() {
+        let rt_raw = include_str!("../../../config/runtimes.toml");
+        let reg = RuntimeRegistry::from_toml_str(rt_raw).expect("valid runtimes.toml");
+        let jero = reg
+            .runtimes
+            .iter()
+            .find(|r| r.id == "jero-engine")
+            .expect("jero-engine runtime");
+        assert_eq!(jero.profiles.len(), 3);
+        for prof in &jero.profiles {
+            assert!(
+                prof.runtime_flags.iter().any(|f| f == "--no-mlock"),
+                "profile {} missing --no-mlock",
+                prof.id
+            );
+        }
+
+        let models_raw = include_str!("../../../config/models.toml");
+        let cat = ModelCatalog::from_toml_str(models_raw).expect("valid models.toml");
+        for id in [
+            "qwen4:35b-a3b-q4_K_M",
+            "llama4:scout-109b",
+            "prompt-guard-86m",
+            "ibm-granite-ttm-r2",
+            "prior-labs-tabpfn-v2",
+            "molmo3:8b-nvfp4",
+        ] {
+            let m = cat
+                .models
+                .iter()
+                .find(|m| m.id == id)
+                .unwrap_or_else(|| panic!("missing model {id}"));
+            assert!(
+                !m.is_structurally_unsupported_for("jero-engine"),
+                "jero-engine should not be static-refused for {id}"
+            );
+            assert!(
+                m.is_structurally_unsupported_for("llama-cpp-upstream"),
+                "llama-cpp-upstream should remain static-refused for {id}"
+            );
+        }
+    }
 }
