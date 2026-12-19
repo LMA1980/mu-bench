@@ -83,10 +83,15 @@ PY
       esac
     fi
 
+    JERO_CMD=("${STAGE_DIR}/bin/jero-diag")
+    if [[ -n "${MU_BENCH_JERO_WRAPPER:-}" ]]; then
+      JERO_CMD=("${MU_BENCH_JERO_WRAPPER}" "${STAGE_DIR}/bin/jero-diag")
+    fi
+
     set +e
     rm -f "${OUT_DIR}/jero_eval.json" "${OUT_DIR}/jero_eval_stderr.log" "${OUT_DIR}/eval_responses.json" "${OUT_DIR}/verification.json" "${OUT_DIR}/jero_serve_eval.log"
     mu_run_with_rss "${OUT_DIR}/time_v.log" \
-      "${STAGE_DIR}/bin/jero-diag" \
+      "${JERO_CMD[@]}" \
       --model "${MODEL_FILE}" \
       --prompt "${PROMPT_STR}" \
       --n-ctx "${MU_BENCH_N_CTX:-2048}" \
@@ -220,7 +225,7 @@ PY
       if [[ ! -s "${OUT_DIR}/verification.json" && ! -s "${OUT_DIR}/jero_eval.json" ]]; then
         if command -v timeout >/dev/null 2>&1; then
           timeout --signal=TERM --kill-after=15s "${EVAL_TIMEOUT}" \
-            "${STAGE_DIR}/bin/jero-diag" \
+            "${JERO_CMD[@]}" \
             --model "${MODEL_FILE}" \
             --eval-suite all \
             --eval-dataset "${MU_BENCH_EVAL_DATASET}" \
@@ -231,7 +236,7 @@ PY
             ${FLAGS[@]+"${FLAGS[@]}"} > /dev/null 2> "${OUT_DIR}/jero_eval_stderr.log" || true
         else
           mu_run_with_rss "${OUT_DIR}/eval_time_v.log" \
-            "${STAGE_DIR}/bin/jero-diag" \
+            "${JERO_CMD[@]}" \
             --model "${MODEL_FILE}" \
             --eval-suite all \
             --eval-dataset "${MU_BENCH_EVAL_DATASET}" \

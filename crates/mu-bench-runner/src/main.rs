@@ -586,13 +586,19 @@ mod tests {
                 .env("MU_BENCH_MODEL_PATH", &model_path)
                 .env("MU_BENCH_EVAL_DATASET", &ds_path)
                 .env("MU_BENCH_MODALITY", "causal_lm")
+                .env("MU_BENCH_JERO_WRAPPER", "bash")
                 .env("MU_BENCH_AI_PIN", "");
             for (k, v) in extra {
                 cmd.env(k, v);
             }
             assert!(cmd.status().expect("run execute").success());
+            let diag_err =
+                fs::read_to_string(out_dir.join("jero_diag_stderr.log")).unwrap_or_default();
+            let raw_exec = fs::read_to_string(out_dir.join("raw_exec.json")).unwrap_or_default();
             fs::read_to_string(&args_log)
-                .unwrap()
+                .unwrap_or_else(|e| {
+                    panic!("args_log missing ({e}); stderr={diag_err}; raw={raw_exec}")
+                })
                 .lines()
                 .map(str::to_string)
                 .collect()
