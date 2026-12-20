@@ -273,6 +273,16 @@ pub enum ReviewArtifactKind {
     Video,
     /// 3D mesh or Gaussian splat (`GLB` / `PLY`).
     Model3d,
+    /// Before/after raster image/anime split-slider comparator pair.
+    ImageComparePair,
+    /// Synchronized A/B audio switcher pair (raw vs. restored/mastered).
+    AudioComparePair,
+    /// 4-angle orthographic CAD preview grid (`iso`, `top`, `front`, `right`).
+    CadOrthoGrid,
+    /// Selectable Z-height CAD cross-section slice preview.
+    CadZSlice,
+    /// Red/blue volumetric STL revision diff preview.
+    CadStlDiff,
     /// Structured JSON overlay or prediction summary.
     #[default]
     JsonOverlay,
@@ -317,6 +327,30 @@ pub struct ReviewArtifactRef {
     /// Optional bounded normalized 3D preview vertices (`<= 256` points) for inline SVG projection.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub preview_points_3d: Vec<[f32; 3]>,
+    /// Optional secondary artifact relative path for before/after image, A/B audio, or STL diff pairs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare_rel_path: Option<String>,
+    /// Optional label for primary artifact (`Before`, `Raw`, `Rev A`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare_label_a: Option<String>,
+    /// Optional label for secondary artifact (`After`, `Enhanced`, `Rev B`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare_label_b: Option<String>,
+    /// Optional Z-height cross-section slice elevations in millimeters.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub z_slice_heights_mm: Vec<f32>,
+    /// Optional CAD DFM composite pass/fail gate status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dfm_passed: Option<bool>,
+    /// Optional `OpenSCAD` compiler warning count for CAD review badges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dfm_warnings: Option<u32>,
+    /// Optional added-volume percentage shown in red/blue STL revision diff viewer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stl_added_pct: Option<f32>,
+    /// Optional removed-volume percentage shown in red/blue STL revision diff viewer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stl_removed_pct: Option<f32>,
 }
 
 /// Full stage-split metrics bundle for one `(model, runtime, profile)` benchmark.

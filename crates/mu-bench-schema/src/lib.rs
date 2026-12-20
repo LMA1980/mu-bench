@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod domain_eval;
 pub mod error;
 pub mod eval;
 pub mod filter;
@@ -16,11 +17,23 @@ pub use config::{
     CompanionRepoSpec, ModelCatalog, ModelEntry, ModelModality, RuntimeEntry, RuntimeProfileSpec,
     RuntimeRegistry, SourceKind, WorkloadSpec,
 };
+pub use domain_eval::{
+    CadDfmLogReport, CadDfmVerdict, CadMeshMetrics, MeshWatertightnessReport, QoeDomain,
+    StlMeshSummary, check_openscad_log_clean, compute_abstention_rate, compute_box_iou,
+    compute_brier_score, compute_ciede2000, compute_conformal_coverage, compute_cosine_similarity,
+    compute_equal_error_rate, compute_log_loss, compute_multispectral_miou,
+    compute_optimality_gap_pct, compute_roc_auroc, compute_se3_jitter_p95, compute_volumetric_dice,
+    compute_watermark_bit_error_rate, compute_word_error_rate, evaluate_avatar_sync_latency_ms,
+    evaluate_cad_dfm, evaluate_mesh_watertightness, score_a11y_recall, score_fim_latency_p95_ms,
+    score_lufs_delta, score_spoiler_leak, summarize_stl_bytes,
+};
 pub use error::SchemaError;
 pub use eval::{
     EvalDatasetItem, EvalItemResponse, ModalityEvalItem, ModalityEvalResponse, PILLAR_SUITES,
-    default_eval_suite, default_modality_eval_suite, parse_eval_suite_jsonl,
-    parse_modality_eval_suite_jsonl, rescore_modality_verification, rescore_verification,
+    default_cad_dfm_eval_suite, default_eval_suite, default_modality_eval_suite,
+    default_qoe_eval_suite, default_specialized_eval_suite, parse_cad_dfm_eval_suite_jsonl,
+    parse_eval_suite_jsonl, parse_modality_eval_suite_jsonl, parse_qoe_eval_suite_jsonl,
+    parse_specialized_eval_suite_jsonl, rescore_modality_verification, rescore_verification,
     score_eval_item, score_modality_verification, score_verification, validate_artifact_rel_path,
     validate_glb_or_ply_bytes, validate_png_or_webp_bytes, validate_svg_security_and_xml,
     validate_wav_signal_bytes,
@@ -818,5 +831,49 @@ mod tests {
         )
         .expect("rescore modality");
         assert_eq!(rescored_svg.eval_items_passed, Some(1));
+    }
+
+    #[test]
+    fn qoe_cad_dfm_and_specialized_embedded_suites_parse_and_score() {
+        let qoe = default_qoe_eval_suite();
+        assert!(qoe.len() >= 11, "expected QoE suite items");
+        assert!(qoe.iter().any(|i| i.metric_name == "lpips"));
+        assert!(qoe.iter().any(|i| i.metric_name == "utmos_v2"));
+        assert!(qoe.iter().any(|i| i.metric_name == "armorm_score"));
+        assert!(qoe.iter().any(|i| i.metric_name == "fim_p95_ms"));
+
+        let cad = default_cad_dfm_eval_suite();
+        assert!(cad.len() >= 10, "expected CAD/DFM suite items");
+        assert!(cad.iter().any(|i| i.metric_name == "manifold_valid"));
+        assert!(
+            cad.iter()
+                .any(|i| i.metric_name == "intersection_vol_45deg_mm3")
+        );
+
+        let spec = default_specialized_eval_suite();
+        assert!(spec.len() >= 12, "expected specialized domain suite items");
+        assert!(spec.iter().any(|i| i.metric_name == "se3_jitter_p95"));
+        assert!(spec.iter().any(|i| i.metric_name == "avatar_sync_p95_ms"));
+        assert!(spec.iter().any(|i| i.metric_name == "delta_e00"));
+        assert!(spec.iter().any(|i| i.metric_name == "watermark_ber"));
+        assert!(spec.iter().any(|i| i.metric_name == "anti_spoof_eer"));
+        assert!(spec.iter().any(|i| i.metric_name == "dice_3d"));
+        assert!(spec.iter().any(|i| i.metric_name == "auroc"));
+        assert!(spec.iter().any(|i| i.metric_name == "brier_score"));
+        assert!(spec.iter().any(|i| i.metric_name == "optimality_gap_pct"));
+        assert!(spec.iter().any(|i| i.metric_name == "empirical_coverage"));
+
+        let cfg = SanitizerConfig::default();
+        for item in qoe.iter().chain(cad.iter()).chain(spec.iter()) {
+            let serialized = serde_json::to_string(item).expect("serialize item");
+            assert_zero_machine_leakage(&serialized, &cfg).expect("zero leakage in suite item");
+        }
+
+        // Verify backward compatibility of ReviewArtifactRef with new optional fields.
+        let legacy_art = r#"{"kind":"svg","rel_path":"artifacts/rt/a.svg","mime_type":"image/svg+xml","sha256":"abc","byte_len":10}"#;
+        let parsed: ReviewArtifactRef = serde_json::from_str(legacy_art).expect("legacy art");
+        assert_eq!(parsed.compare_rel_path, None);
+        assert_eq!(parsed.z_slice_heights_mm, Vec::<f32>::new());
+        assert_eq!(parsed.dfm_passed, None);
     }
 }

@@ -22,11 +22,12 @@ mod tests {
 
     use crate::view_model::{
         PortalTab, ProgressRowFilter, artifact_data_url, bar_pct, build_challenge_issue_url,
-        compute_batch_overview, compute_capability_matrix, compute_runtime_kpis, filter_comparison,
-        filter_progress_matrix, format_duration_ms, format_pillar_summary,
-        format_pipeline_sub_stages, format_primary_throughput, has_eval_outputs, progress_badge,
-        project_3d_points_svg, resolve_eval_review_rows, should_refresh_results, status_badge,
-        summarize_active_execution,
+        clamp_split_pct, collect_qoe_badges, compute_batch_overview, compute_capability_matrix,
+        compute_runtime_kpis, filter_comparison, filter_progress_matrix, format_dfm_badge,
+        format_duration_ms, format_pillar_summary, format_pipeline_sub_stages,
+        format_primary_throughput, format_stl_diff_summary, format_z_slice_label, has_eval_outputs,
+        progress_badge, project_3d_points_svg, resolve_eval_review_rows, should_refresh_results,
+        status_badge, summarize_active_execution,
     };
 
     fn sample_runtime_and_result() -> (RuntimeBuildRecord, RuntimeModelResult) {
@@ -525,6 +526,7 @@ mod tests {
                 caption: Some("Vector icon".to_string()),
                 boxes: Vec::new(),
                 preview_points_3d: Vec::new(),
+                ..ReviewArtifactRef::default()
             }],
         }];
         let mut res_3d = res_svg.clone();
@@ -624,7 +626,7 @@ mod tests {
         assert_eq!(artifact_data_url("../evil", "artifacts/a.svg"), None);
 
         let pts = vec![[-1.0, -1.0, -1.0], [1.0, 2.0, 1.0], [0.0, 0.5, -0.5]];
-        for mode in ["iso", "front", "top"] {
+        for mode in ["iso", "front", "top", "right"] {
             let proj = project_3d_points_svg(&pts, mode);
             assert_eq!(proj.len(), 3);
             for (u, v) in proj {
@@ -632,5 +634,61 @@ mod tests {
                 assert!((-88.1..=88.1).contains(&v));
             }
         }
+    }
+
+    #[test]
+    fn qoe_badges_and_cad_diff_view_helpers_work_under_miri() {
+        let (report, res_svg) = sample_svg_batch_report();
+        let mut filter = FilterState::default();
+        filter
+            .selected_runtimes
+            .insert("llama-cpp-spacemit".to_string());
+        let badges = collect_qoe_badges(&report, &filter, ModelModality::TextToGraphicVector);
+        assert_eq!(badges.len(), 1);
+        assert_eq!(badges[0].label, "svg_safe 1/1");
+        assert!(badges[0].passed);
+
+        assert!((clamp_split_pct(-10.0) - 0.0).abs() < 1e-9);
+        assert!((clamp_split_pct(142.0) - 100.0).abs() < 1e-9);
+        assert!((clamp_split_pct(f64::NAN) - 50.0).abs() < 1e-9);
+
+        let cad_art = ReviewArtifactRef {
+            kind: ReviewArtifactKind::CadStlDiff,
+            rel_path: "artifacts/cad/rev_a.stl".to_string(),
+            compare_rel_path: Some("artifacts/cad/rev_b.stl".to_string()),
+            dfm_passed: Some(true),
+            dfm_warnings: Some(0),
+            stl_added_pct: Some(4.25),
+            stl_removed_pct: Some(1.50),
+            z_slice_heights_mm: vec![0.2, 2.0, 6.4],
+            ..ReviewArtifactRef::default()
+        };
+        let (lbl, cls, warn) = format_dfm_badge(&cad_art).expect("dfm badge");
+        assert_eq!((lbl, cls, warn.as_str()), ("DFM PASS", "ok", "0 warnings"));
+        assert_eq!(
+            format_stl_diff_summary(&cad_art),
+            ("+4.25%".to_string(), "-1.50%".to_string())
+        );
+        assert_eq!(format_z_slice_label(6.4), "z=6.4mm");
+
+        // Embedded QoE / CAD / specialized fallback metadata resolves cleanly.
+        let mut cad_res = res_svg;
+        cad_res.modality = Some(ModelModality::Geometry3d);
+        cad_res.verification.as_mut().unwrap().items = vec![EvalItemVerdict {
+            id: "cad_rack_ear_wall_001".to_string(),
+            output: "wall ok".to_string(),
+            passed: true,
+            modality: Some(ModelModality::Geometry3d),
+            metric_name: Some("min_wall_mm".to_string()),
+            metric_value: Some(2.0),
+            threshold: Some(1.6),
+            artifacts: vec![cad_art],
+        }];
+        let mut rep2 = report;
+        rep2.results = vec![cad_res.clone()];
+        let rows = resolve_eval_review_rows(&rep2, &cad_res);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].prompt.contains("1U rack-mount ear"));
+        assert!(rows[0].expected_answer.contains("1.6000"));
     }
 }

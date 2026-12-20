@@ -7,7 +7,8 @@ use mu_bench_schema::{
     EvalDatasetItem, FilterState, ModalityEvalItem, ModalityPipelineMetrics, ModelModality,
     ProgressCell, ProgressModelRow, ResultStatus, ReviewArtifactRef, RuntimeBuildRecord,
     RuntimeColumnProgress, RuntimeModelResult, ThroughputUnit, VerificationMetrics,
-    cmp_model_runtime_key, default_eval_suite, default_modality_eval_suite,
+    cmp_model_runtime_key, default_cad_dfm_eval_suite, default_eval_suite,
+    default_modality_eval_suite, default_qoe_eval_suite, default_specialized_eval_suite,
     validate_artifact_rel_path,
 };
 
@@ -652,6 +653,7 @@ pub fn project_3d_points_svg(points: &[[f32; 3]], mode: &str) -> Vec<(f32, f32)>
         .map(|&[x, y, z]| match mode {
             "front" => (x, -y),
             "top" => (x, z),
+            "right" => (z, -y),
             _ => ((x - z) * 0.866_025_4, f32::midpoint(x, z) - y),
         })
         .collect();
@@ -918,18 +920,19 @@ pub fn resolve_eval_review_rows(
         .map(|item| (item.id.as_str(), item))
         .collect();
 
-    let fallback_mod_suite;
-    let mod_suite_slice: &[ModalityEvalItem] = if report.modality_eval_suite.is_empty() {
-        fallback_mod_suite = default_modality_eval_suite();
-        &fallback_mod_suite
+    let mut combined_mod_suite: Vec<ModalityEvalItem> = if report.modality_eval_suite.is_empty() {
+        default_modality_eval_suite()
     } else {
-        &report.modality_eval_suite
+        report.modality_eval_suite.clone()
     };
+    combined_mod_suite.extend(default_qoe_eval_suite());
+    combined_mod_suite.extend(default_cad_dfm_eval_suite());
+    combined_mod_suite.extend(default_specialized_eval_suite());
 
-    let mod_by_id: BTreeMap<&str, &ModalityEvalItem> = mod_suite_slice
-        .iter()
-        .map(|item| (item.id.as_str(), item))
-        .collect();
+    let mut mod_by_id: BTreeMap<&str, &ModalityEvalItem> = BTreeMap::new();
+    for item in &combined_mod_suite {
+        mod_by_id.entry(item.id.as_str()).or_insert(item);
+    }
 
     verif
         .items
@@ -1096,5 +1099,103 @@ pub fn bar_pct(value: f64, max_val: f64) -> f64 {
         0.0
     } else {
         ((value / max_val) * 100.0).clamp(2.0, 100.0)
+    }
+}
+
+/// Compact `QoE` / `DFM` / specialized metric badge rendered in scorecard columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QoeScoreBadge {
+    /// Short metric label (e.g. `lpips 0.12`).
+    pub label: String,
+    /// True when the evaluated gate passed.
+    pub passed: bool,
+}
+
+/// Collect up to 4 compact `QoE` / `DFM` / specialized gate badges for a modality row across
+/// the currently filtered results.
+#[must_use]
+pub fn collect_qoe_badges(
+    report: &BatchReport,
+    filter: &FilterState,
+    modality: ModelModality,
+) -> Vec<QoeScoreBadge> {
+    let mut by_metric: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for res in &report.results {
+        if !filter.selected_runtimes.contains(&res.runtime_id) {
+            continue;
+        }
+        if filter.wave.is_some_and(|w| res.wave != w) {
+            continue;
+        }
+        if res.resolved_modality(report) != modality {
+            continue;
+        }
+        let Some(verif) = res.verification.as_ref() else {
+            continue;
+        };
+        for item in &verif.items {
+            let Some(name) = item.metric_name.as_deref() else {
+                continue;
+            };
+            let entry = by_metric.entry(name.to_string()).or_insert((0, 0));
+            if item.passed {
+                entry.0 += 1;
+            }
+            entry.1 += 1;
+        }
+    }
+    by_metric
+        .into_iter()
+        .take(4)
+        .map(|(name, (passed, total))| QoeScoreBadge {
+            label: format!("{name} {passed}/{total}"),
+            passed: passed == total && total > 0,
+        })
+        .collect()
+}
+
+/// Clamp before/after split-slider percentage cleanly to `[0.0, 100.0]`.
+#[must_use]
+pub fn clamp_split_pct(raw: f64) -> f64 {
+    if raw.is_finite() {
+        raw.clamp(0.0, 100.0)
+    } else {
+        50.0
+    }
+}
+
+/// Format CAD DFM pass/fail badge text, CSS class suffix, and warning summary.
+#[must_use]
+pub fn format_dfm_badge(art: &ReviewArtifactRef) -> Option<(&'static str, &'static str, String)> {
+    let passed = art.dfm_passed?;
+    let warnings = art.dfm_warnings.unwrap_or(0);
+    if passed {
+        Some(("DFM PASS", "ok", format!("{warnings} warnings")))
+    } else {
+        Some(("DFM FAIL", "err", format!("{warnings} warnings")))
+    }
+}
+
+/// Format red (added) and blue (removed) volumetric STL revision diff percentages.
+#[must_use]
+pub fn format_stl_diff_summary(art: &ReviewArtifactRef) -> (String, String) {
+    let added = art
+        .stl_added_pct
+        .filter(|v| v.is_finite())
+        .map_or_else(|| "—".to_string(), |v| format!("+{v:.2}%"));
+    let removed = art
+        .stl_removed_pct
+        .filter(|v| v.is_finite())
+        .map_or_else(|| "—".to_string(), |v| format!("-{v:.2}%"));
+    (added, removed)
+}
+
+/// Format a selectable Z-height cross-section slice label in millimeters.
+#[must_use]
+pub fn format_z_slice_label(height_mm: f32) -> String {
+    if height_mm.is_finite() {
+        format!("z={height_mm:.1}mm")
+    } else {
+        "z=—".to_string()
     }
 }
