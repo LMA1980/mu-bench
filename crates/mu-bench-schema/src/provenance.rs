@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::ModelEntry;
+use crate::config::{ModelEntry, ModelModality};
 use crate::metrics::{ResultStatus, StageSplitMetrics, VerificationMetrics, WorkflowTiming};
 
 /// Exact upstream source version metadata enabling one-click community reproduction.
@@ -105,6 +105,9 @@ pub struct RuntimeModelResult {
     pub display_name: String,
     /// Wave (`1..=8`).
     pub wave: u8,
+    /// Optional model workload modality (resolved via `models` catalog for legacy batches).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modality: Option<ModelModality>,
     /// Model family.
     pub family: String,
     /// Model architecture.
@@ -130,6 +133,20 @@ pub struct RuntimeModelResult {
     pub verification: Option<VerificationMetrics>,
     /// Timing for this specific model run (separates build overhead from runtime-only duration).
     pub run_timing: WorkflowTiming,
+}
+
+impl RuntimeModelResult {
+    /// Resolve this row's [`ModelModality`], falling back to the catalog snapshot in `report`.
+    #[must_use]
+    pub fn resolved_modality(&self, report: &BatchReport) -> ModelModality {
+        self.modality.unwrap_or_else(|| {
+            report
+                .models
+                .iter()
+                .find(|m| m.id == self.model_id)
+                .map_or(ModelModality::CausalLm, |m| m.modality)
+        })
+    }
 }
 
 /// Sanitized hardware platform summary (generic `SoC` description, zero hostname).
@@ -167,6 +184,9 @@ pub struct BatchReport {
     /// Canonical 5-pillar evaluation items (`prompt`, `expected_answer`, `scoring_method`) evaluated in this batch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub eval_suite: Vec<crate::eval::EvalDatasetItem>,
+    /// Canonical multimodal evaluation items evaluated in this batch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modality_eval_suite: Vec<crate::eval::ModalityEvalItem>,
     /// Benchmark result matrix entries.
     pub results: Vec<RuntimeModelResult>,
 }

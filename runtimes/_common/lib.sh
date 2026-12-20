@@ -98,6 +98,39 @@ mu_resolve_model_gguf() {
   return 1
 }
 
+mu_resolve_model_artifact() {
+  local model_path="${1:-}"
+  local ollama_tag="${2:-}"
+
+  if [[ -n "${model_path}" ]]; then
+    if [[ -f "${model_path}" ]]; then
+      printf '%s\n' "${model_path}"
+      return 0
+    fi
+    if [[ -d "${model_path}" ]]; then
+      if [[ -f "${model_path}/model.safetensors.index.json" ]]; then
+        printf '%s\n' "${model_path}/model.safetensors.index.json"
+        return 0
+      fi
+      if [[ -f "${model_path}/pipeline_manifest.json" ]]; then
+        printf '%s\n' "${model_path}/pipeline_manifest.json"
+        return 0
+      fi
+      printf '%s\n' "${model_path}"
+      return 0
+    fi
+    local stem="${model_path%.*}"
+    for ext in safetensors onnx gguf; do
+      if [[ -f "${stem}.${ext}" ]]; then
+        printf '%s\n' "${stem}.${ext}"
+        return 0
+      fi
+    done
+  fi
+
+  mu_resolve_model_gguf "${model_path}" "${ollama_tag}"
+}
+
 _mu_lookup_ollama_gguf_blob() {
   local model_dir="$1"
   local ollama_tag="$2"

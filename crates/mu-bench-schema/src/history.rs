@@ -266,10 +266,24 @@ fn compute_pair_delta(cur: &RuntimeModelResult, prev: &RuntimeModelResult) -> Mo
         _ => None,
     };
 
+    let cur_primary = cur
+        .stages
+        .as_ref()
+        .and_then(|s| s.modality_pipeline.as_ref())
+        .map(|p| p.primary_throughput.mean)
+        .filter(|v| *v > 0.0);
+    let prev_primary = prev
+        .stages
+        .as_ref()
+        .and_then(|s| s.modality_pipeline.as_ref())
+        .map(|p| p.primary_throughput.mean)
+        .filter(|v| *v > 0.0);
+    let primary_delta_pct = pct_delta(cur_primary, prev_primary);
+
     let transition = classify_transition(
         cur.status,
         prev.status,
-        decode_delta_pct.or(prefill_delta_pct),
+        decode_delta_pct.or(primary_delta_pct).or(prefill_delta_pct),
     );
 
     ModelRegressionDelta {

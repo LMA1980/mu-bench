@@ -47,7 +47,7 @@ PY
       "${MU_BENCH_RUNTIME_FLAGS_JSON:-[]}"
     ;;
   execute)
-    MODEL_FILE="$(mu_resolve_model_gguf "${MU_BENCH_MODEL_PATH:-}" "${MU_BENCH_OLLAMA_TAG:-}" || true)"
+    MODEL_FILE="$(mu_resolve_model_artifact "${MU_BENCH_MODEL_PATH:-}" "${MU_BENCH_OLLAMA_TAG:-}" || true)"
     if [[ -z "${MODEL_FILE}" ]]; then
       echo '{"status":"skipped","diagnostic":"checkpoint file not staged"}' > "${OUT_DIR}/raw_exec.json"
       exit 0
@@ -393,6 +393,8 @@ doc = {
     },
     "verification": verif,
 }
+if isinstance(payload.get("modality_pipeline"), dict):
+    doc["stages"]["modality_pipeline"] = payload["modality_pipeline"]
 out_p.write_text(json.dumps(doc, indent=2), encoding="utf-8")
 PY
     ;;

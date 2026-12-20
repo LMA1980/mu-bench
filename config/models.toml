@@ -1482,3 +1482,474 @@ modality = "causal_lm"
 default_n_ctx = 2048
 prompt_tokens = [128, 512]
 gen_tokens = 64
+
+[[models]]
+id = "kokoro-82m"
+display_name = "Kokoro-82M (TTS 24 kHz)"
+wave = 8
+family = "Speech Synthesis (TTS)"
+architecture = "kokoro-istftnet"
+quantization = "F16"
+format = "SafeTensors"
+size_gib = 0.16
+active_params_b = 0.082
+checkpoint_filename = "kokoro-82m.safetensors"
+upstream_hf_repo = "hexgrad/Kokoro-82M"
+source_license = "Apache-2.0"
+modality = "text_to_speech"
+default_n_ctx = 512
+prompt_tokens = [64]
+gen_tokens = 128
+
+[models.workload]
+sample_rate_hz = 24000
+audio_duration_secs = 5
+
+[[models]]
+id = "piper-lessac-medium"
+display_name = "Piper VITS (en_US-lessac-medium)"
+wave = 8
+family = "Speech Synthesis (TTS)"
+architecture = "vits"
+quantization = "F32"
+format = "ONNX"
+size_gib = 0.06
+active_params_b = 0.015
+checkpoint_filename = "en_US-lessac-medium.onnx"
+upstream_hf_repo = "rhasspy/piper-voices"
+source_license = "MIT"
+modality = "text_to_speech"
+default_n_ctx = 512
+prompt_tokens = [64]
+gen_tokens = 128
+
+[models.workload]
+sample_rate_hz = 22050
+audio_duration_secs = 5
+
+[[models]]
+id = "outetts-0.3b-dac"
+display_name = "OuteTTS-0.3B (RVQ + DAC)"
+wave = 8
+family = "Speech Synthesis (TTS)"
+architecture = "outetts-rvq"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 0.35
+active_params_b = 0.300
+checkpoint_filename = "outetts-0.3b-dac-q4_k_m.gguf"
+upstream_hf_repo = "OuteAI/OuteTTS-0.3-500M-GGUF"
+source_license = "Apache-2.0"
+modality = "text_to_speech"
+default_n_ctx = 2048
+prompt_tokens = [64]
+gen_tokens = 256
+
+[models.workload]
+sample_rate_hz = 24000
+audio_duration_secs = 5
+
+[[models]]
+id = "stable-audio-open-small"
+display_name = "Stable Audio Open Small (Flow DiT)"
+wave = 8
+family = "Text-to-Audio (TTA)"
+architecture = "stable-audio-dit"
+quantization = "F16"
+format = "SafeTensors"
+size_gib = 0.85
+active_params_b = 0.420
+checkpoint_filename = "stable-audio-open-small"
+upstream_hf_repo = "stabilityai/stable-audio-open-small"
+source_license = "Stability AI Community"
+modality = "text_to_audio"
+default_n_ctx = 512
+prompt_tokens = [64]
+gen_tokens = 128
+
+[models.workload]
+sample_rate_hz = 44100
+audio_duration_secs = 10
+denoising_steps = 8
+
+[[models]]
+id = "musicgen-small-300m"
+display_name = "MusicGen-Small-300M (Delay RVQ)"
+wave = 8
+family = "Text-to-Audio (TTA)"
+architecture = "musicgen-rvq"
+quantization = "F16"
+format = "SafeTensors"
+size_gib = 1.15
+active_params_b = 0.300
+checkpoint_filename = "musicgen-small.safetensors"
+upstream_hf_repo = "facebook/musicgen-small"
+source_license = "CC-BY-NC-4.0"
+modality = "text_to_audio"
+default_n_ctx = 1024
+prompt_tokens = [64]
+gen_tokens = 256
+
+[models.workload]
+sample_rate_hz = 32000
+audio_duration_secs = 8
+
+[[models]]
+id = "whisper-large-v3-turbo"
+display_name = "Whisper-Large-v3-Turbo (ASR / Translate)"
+wave = 8
+family = "Audio Understanding"
+architecture = "whisper"
+quantization = "Q5_0"
+format = "GGUF"
+size_gib = 0.55
+active_params_b = 0.809
+checkpoint_filename = "ggml-large-v3-turbo-q5_0.bin"
+upstream_hf_repo = "ggerganov/whisper.cpp"
+source_license = "MIT"
+modality = "audio_understanding"
+default_n_ctx = 1500
+prompt_tokens = [128]
+gen_tokens = 128
+
+[models.workload]
+sample_rate_hz = 16000
+audio_duration_secs = 10
+
+[[models]]
+id = "clap-htsat-unfused"
+display_name = "CLAP HTSAT-Unfused (Audio-Text Embed)"
+wave = 8
+family = "Audio Understanding"
+architecture = "clap"
+quantization = "F16"
+format = "SafeTensors"
+size_gib = 0.38
+active_params_b = 0.150
+checkpoint_filename = "clap-htsat-unfused.safetensors"
+upstream_hf_repo = "laion/clap-htsat-unfused"
+source_license = "CC0-1.0"
+modality = "audio_understanding"
+default_n_ctx = 512
+prompt_tokens = [128]
+gen_tokens = 1
+
+[models.workload]
+sample_rate_hz = 48000
+audio_duration_secs = 5
+
+[[models]]
+id = "sana-0.6b-512px"
+display_name = "Sana-0.6B Linear DiT (512x512)"
+wave = 8
+family = "Text-to-Graphic (Raster)"
+architecture = "sana-dit"
+quantization = "F16"
+format = "SafeTensors"
+size_gib = 1.65
+active_params_b = 0.600
+checkpoint_filename = "sana-0.6b-512px"
+upstream_hf_repo = "Efficient-Large-Model/Sana_600M_512px"
+source_license = "Apache-2.0"
+modality = "text_to_graphic_raster"
+default_n_ctx = 512
+prompt_tokens = [64]
+gen_tokens = 1
+
+[models.workload]
+image_width = 512
+image_height = 512
+denoising_steps = 20
+
+[[models]]
+id = "sdxl-turbo-q4_k"
+display_name = "SDXL-Turbo (4-step Q4_K)"
+wave = 8
+family = "Text-to-Graphic (Raster)"
+architecture = "sdxl-turbo"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 3.80
+active_params_b = 2.600
+checkpoint_filename = "sdxl-turbo-q4_k.gguf"
+upstream_hf_repo = "stabilityai/sdxl-turbo"
+source_license = "Stability AI Community"
+modality = "text_to_graphic_raster"
+default_n_ctx = 512
+prompt_tokens = [64]
+gen_tokens = 1
+
+[models.workload]
+image_width = 512
+image_height = 512
+denoising_steps = 4
+
+[[models]]
+id = "omnivector-svg-1.5b"
+display_name = "OmniSVG / StarVector-1.5B (Vector SVG)"
+wave = 8
+family = "Text-to-Graphic (Vector)"
+architecture = "vector-svg"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 1.05
+active_params_b = 1.500
+checkpoint_filename = "omnivector-svg-1.5b-q4_k_m.gguf"
+upstream_hf_repo = "joanrod/starvector-1b-im2svg"
+source_license = "Apache-2.0"
+modality = "text_to_graphic_vector"
+default_n_ctx = 4096
+prompt_tokens = [128]
+gen_tokens = 512
+
+[[models]]
+id = "wan2.1-t2v-1.3b-q4_k"
+display_name = "Wan2.1-T2V-1.3B (480p 16f Q4_K)"
+wave = 8
+family = "Text-to-Video (TTV)"
+architecture = "wan21-dit"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 2.40
+active_params_b = 1.300
+checkpoint_filename = "wan2.1-t2v-1.3b-q4_k.gguf"
+upstream_hf_repo = "Wan-AI/Wan2.1-T2V-1.3B"
+source_license = "Apache-2.0"
+modality = "text_to_video"
+default_n_ctx = 2048
+prompt_tokens = [64]
+gen_tokens = 1
+
+[models.workload]
+image_width = 480
+image_height = 320
+video_frames = 16
+denoising_steps = 12
+
+[[models]]
+id = "triposr-base"
+display_name = "TripoSR-Base (Triplane GLB)"
+wave = 8
+family = "3D Geometry"
+architecture = "triposr"
+quantization = "F16"
+format = "SafeTensors"
+size_gib = 0.85
+active_params_b = 0.420
+checkpoint_filename = "triposr-base.safetensors"
+upstream_hf_repo = "stabilityai/TripoSR"
+source_license = "MIT"
+modality = "geometry_3d"
+default_n_ctx = 512
+prompt_tokens = [64]
+gen_tokens = 1
+
+[models.workload]
+mesh_grid_res = 128
+
+[[models]]
+id = "yolov11n-det"
+display_name = "YOLOv11n (Object Detection)"
+wave = 8
+family = "Spatial Vision"
+architecture = "yolo"
+quantization = "F16"
+format = "ONNX"
+size_gib = 0.01
+active_params_b = 0.003
+checkpoint_filename = "yolov11n.onnx"
+upstream_hf_repo = "Ultralytics/YOLO11"
+source_license = "AGPL-3.0"
+modality = "spatial_vision"
+default_n_ctx = 512
+prompt_tokens = [1]
+gen_tokens = 1
+
+[models.workload]
+image_width = 640
+image_height = 640
+
+[[models]]
+id = "sam2.1-hiera-tiny"
+display_name = "SAM 2.1 Hiera-Tiny (Segmentation)"
+wave = 8
+family = "Spatial Vision"
+architecture = "sam2"
+quantization = "F16"
+format = "SafeTensors"
+size_gib = 0.08
+active_params_b = 0.039
+checkpoint_filename = "sam2.1-hiera-tiny.safetensors"
+upstream_hf_repo = "facebook/sam2.1-hiera-tiny"
+source_license = "Apache-2.0"
+modality = "spatial_vision"
+default_n_ctx = 512
+prompt_tokens = [1]
+gen_tokens = 1
+
+[models.workload]
+image_width = 512
+image_height = 512
+
+[[models]]
+id = "depth-anything-v2-small"
+display_name = "Depth-Anything-V2-Small (Monocular Depth)"
+wave = 8
+family = "Spatial Vision"
+architecture = "depth-anything-v2"
+quantization = "F16"
+format = "SafeTensors"
+size_gib = 0.05
+active_params_b = 0.025
+checkpoint_filename = "depth-anything-v2-small.safetensors"
+upstream_hf_repo = "depth-anything/Depth-Anything-V2-Small"
+source_license = "Apache-2.0"
+modality = "spatial_vision"
+default_n_ctx = 512
+prompt_tokens = [1]
+gen_tokens = 1
+
+[models.workload]
+image_width = 518
+image_height = 518
+
+[[models]]
+id = "got-ocr2-580m"
+display_name = "GOT-OCR2.0-580M (Document OCR)"
+wave = 8
+family = "Spatial Vision"
+architecture = "got-ocr2"
+quantization = "F16"
+format = "SafeTensors"
+size_gib = 1.15
+active_params_b = 0.580
+checkpoint_filename = "got-ocr2-580m.safetensors"
+upstream_hf_repo = "stepfun-ai/GOT-OCR2_0"
+source_license = "Apache-2.0"
+modality = "spatial_vision"
+default_n_ctx = 2048
+prompt_tokens = [128]
+gen_tokens = 256
+
+[models.workload]
+image_width = 1024
+image_height = 1024
+
+[[models]]
+id = "modernbert-base-ner-pii"
+display_name = "ModernBERT-Base-NER-PII (Token Classification)"
+wave = 8
+family = "Token-Level NLP"
+architecture = "modernbert-token-cls"
+quantization = "F16"
+format = "SafeTensors"
+size_gib = 0.30
+active_params_b = 0.149
+checkpoint_filename = "modernbert-base-ner-pii.safetensors"
+upstream_hf_repo = "answerdotai/ModernBERT-base"
+source_license = "Apache-2.0"
+modality = "token_classification"
+default_n_ctx = 1024
+prompt_tokens = [128]
+gen_tokens = 1
+
+[[models]]
+id = "deberta-v3-base-zeroshot-nli"
+display_name = "DeBERTa-v3-Base-NLI (Zero-Shot)"
+wave = 8
+family = "Token-Level NLP"
+architecture = "deberta-v3-nli"
+quantization = "F16"
+format = "SafeTensors"
+size_gib = 0.36
+active_params_b = 0.184
+checkpoint_filename = "deberta-v3-base-zeroshot-nli.safetensors"
+upstream_hf_repo = "MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli"
+source_license = "MIT"
+modality = "token_classification"
+default_n_ctx = 512
+prompt_tokens = [128]
+gen_tokens = 1
+
+[[models]]
+id = "graphormer-pcqm4mv2"
+display_name = "Graphormer-PCQM4Mv2 (Graph Neural Net)"
+wave = 8
+family = "Graph & Scientific AI"
+architecture = "graphormer"
+quantization = "F32"
+format = "SafeTensors"
+size_gib = 0.19
+active_params_b = 0.047
+checkpoint_filename = "graphormer-pcqm4mv2.safetensors"
+upstream_hf_repo = "clefourrier/graphormer-base-pcqm4mv2"
+source_license = "MIT"
+modality = "graph_scientific"
+default_n_ctx = 512
+prompt_tokens = [128]
+gen_tokens = 1
+
+[models.workload]
+graph_nodes = 128
+graph_edges = 512
+
+[[models]]
+id = "esm2-t12-35m"
+display_name = "ESM-2-T12-35M (Protein LM)"
+wave = 8
+family = "Graph & Scientific AI"
+architecture = "esm2"
+quantization = "F16"
+format = "SafeTensors"
+size_gib = 0.07
+active_params_b = 0.035
+checkpoint_filename = "esm2-t12-35m.safetensors"
+upstream_hf_repo = "facebook/esm2_t12_35M_UR50D"
+source_license = "MIT"
+modality = "graph_scientific"
+default_n_ctx = 1024
+prompt_tokens = [256]
+gen_tokens = 1
+
+[[models]]
+id = "fno2d-navier-stokes"
+display_name = "FNO-2D Navier-Stokes (PDE Operator)"
+wave = 8
+family = "Graph & Scientific AI"
+architecture = "fno-2d"
+quantization = "F32"
+format = "SafeTensors"
+size_gib = 0.04
+active_params_b = 0.010
+checkpoint_filename = "fno2d-navier-stokes.safetensors"
+upstream_hf_repo = "neuraloperator/neuraloperator"
+source_license = "MIT"
+modality = "graph_scientific"
+default_n_ctx = 512
+prompt_tokens = [64]
+gen_tokens = 1
+
+[models.workload]
+image_width = 64
+image_height = 64
+
+[[models]]
+id = "qwen3-1.7b-mtp-spec"
+display_name = "Qwen3-1.7B (MTP Speculative k=4)"
+wave = 8
+family = "Speculative Decoding"
+architecture = "qwen3"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 1.15
+active_params_b = 1.700
+checkpoint_filename = "qwen3-1.7b-q4_k_m.gguf"
+upstream_hf_repo = "Qwen/Qwen3-1.7B-GGUF"
+source_license = "Apache-2.0"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[models.workload]
+speculative_draft_k = 4

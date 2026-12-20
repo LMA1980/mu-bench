@@ -190,6 +190,135 @@ pub struct DecodeStageMetrics {
     pub decode_tok_per_s: StatSummary,
 }
 
+/// Canonical primary throughput unit for modality-normalized comparisons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThroughputUnit {
+    /// Autoregressive tokens per second (`tok/s`).
+    #[default]
+    TokPerSec,
+    /// Non-autoregressive samples/items per second (`items/s`).
+    ItemsPerSec,
+    /// Real-time factor for audio (`x RT`; higher is faster, e.g. `audio_sec / wall_sec`).
+    RealTimeFactor,
+    /// Diffusion/flow denoising steps per second (`steps/s`).
+    StepsPerSec,
+    /// Video frames per second (`fps`).
+    FramesPerSec,
+    /// Spatial vision megapixels per second (`MPix/s`).
+    MegapixelsPerSec,
+    /// 3D meshes/splats generated per second (`meshes/s`).
+    MeshesPerSec,
+    /// Sparse graph nodes processed per second (`nodes/s`).
+    NodesPerSec,
+}
+
+impl ThroughputUnit {
+    /// Short display suffix for tables and scorecards.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TokPerSec => "tok/s",
+            Self::ItemsPerSec => "items/s",
+            Self::RealTimeFactor => "x RT",
+            Self::StepsPerSec => "steps/s",
+            Self::FramesPerSec => "fps",
+            Self::MegapixelsPerSec => "MPix/s",
+            Self::MeshesPerSec => "meshes/s",
+            Self::NodesPerSec => "nodes/s",
+        }
+    }
+}
+
+/// Modality-aware stage-split timings for generative, spatial vision, 3D, and scientific workloads.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ModalityPipelineMetrics {
+    /// Primary throughput unit matching the evaluated modality.
+    #[serde(default)]
+    pub primary_unit: ThroughputUnit,
+    /// Primary normalized throughput summary.
+    #[serde(default)]
+    pub primary_throughput: StatSummary,
+    /// Conditioning / prompt / feature encoder stage duration in ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conditioning_encode_ms: Option<f64>,
+    /// Iterative solver (denoising / flow / autoregressive RVQ) stage duration in ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iterative_solve_ms: Option<f64>,
+    /// Synthesis decoder (VAE / `ISTFTNet` / DAC / marching-cubes) stage duration in ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synthesis_decode_ms: Option<f64>,
+    /// Post-processing / sanitization (NMS, SVG sanitizer, GLB pack) duration in ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub postprocess_sanitize_ms: Option<f64>,
+    /// Speculative / MTP token acceptance rate (`0.0..=1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculative_accept_rate: Option<f64>,
+    /// Measured wall-time speedup factor vs. baseline single-token decode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculative_speedup_x: Option<f64>,
+}
+
+/// Kind of persisted human-review media artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewArtifactKind {
+    /// Audio waveform sample (`WAV` / `FLAC`).
+    Audio,
+    /// Raster image sample (`PNG` / `WebP`).
+    Image,
+    /// Sanitized vector graphic (`SVG`).
+    Svg,
+    /// Video clip (`MP4` / `WebM`).
+    Video,
+    /// 3D mesh or Gaussian splat (`GLB` / `PLY`).
+    Model3d,
+    /// Structured JSON overlay or prediction summary.
+    #[default]
+    JsonOverlay,
+}
+
+/// Normalized bounding box overlay (`0.0..=1.0`) rendered on spatial vision review images.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SpatialBoxOverlay {
+    /// Left coordinate (`0.0..=1.0`).
+    pub x1: f32,
+    /// Top coordinate (`0.0..=1.0`).
+    pub y1: f32,
+    /// Right coordinate (`0.0..=1.0`).
+    pub x2: f32,
+    /// Bottom coordinate (`0.0..=1.0`).
+    pub y2: f32,
+    /// Human-readable class or layout label.
+    pub label: String,
+    /// Calibrated confidence score (`0.0..=1.0`).
+    pub score: f32,
+}
+
+/// Reference to a bounded, sanitized review sample artifact stored under the batch directory / S3.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ReviewArtifactRef {
+    /// Artifact preview category.
+    pub kind: ReviewArtifactKind,
+    /// Relative path inside `batches/<batch_id>/` (always prefixed with `artifacts/`).
+    pub rel_path: String,
+    /// MIME type used when uploading to object storage.
+    pub mime_type: String,
+    /// Hex SHA-256 digest of the stored bytes.
+    pub sha256: String,
+    /// Exact byte length of the stored artifact.
+    pub byte_len: u64,
+    /// Optional short display caption.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    /// Optional normalized spatial bounding-box overlays.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boxes: Vec<SpatialBoxOverlay>,
+    /// Optional bounded normalized 3D preview vertices (`<= 256` points) for inline SVG projection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preview_points_3d: Vec<[f32; 3]>,
+}
+
 /// Full stage-split metrics bundle for one `(model, runtime, profile)` benchmark.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct StageSplitMetrics {
@@ -201,10 +330,13 @@ pub struct StageSplitMetrics {
     pub compute: ComputeStageMetrics,
     /// Autoregressive decode stage.
     pub decode: DecodeStageMetrics,
+    /// Optional modality-aware pipeline timings and normalized throughput.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modality_pipeline: Option<ModalityPipelineMetrics>,
 }
 
 /// Captured model output and deterministic grading verdict for one evaluation dataset item.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct EvalItemVerdict {
     /// Evaluation item identifier matching [`crate::eval::EvalDatasetItem::id`].
     pub id: String,
@@ -212,6 +344,21 @@ pub struct EvalItemVerdict {
     pub output: String,
     /// Whether deterministic scoring graded `output` as passing.
     pub passed: bool,
+    /// Optional modality tag for multimodal evaluation items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modality: Option<crate::config::ModelModality>,
+    /// Optional quantitative metric name (e.g. `wer`, `psnr_db`, `miou`, `svg_safe`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric_name: Option<String>,
+    /// Optional quantitative metric value observed during evaluation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric_value: Option<f64>,
+    /// Optional pass threshold applied to `metric_value`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<f64>,
+    /// Optional bounded review sample artifacts linked to this verdict.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<ReviewArtifactRef>,
 }
 
 /// Optional determinism and open-source capability verification metrics.
@@ -341,6 +488,8 @@ pub enum ResultStatus {
     UnsupportedArch,
     /// Tensor quantization format unsupported by runtime.
     UnsupportedQuant,
+    /// Workload modality unsupported by runtime.
+    UnsupportedModality,
     /// Refused due to bounded `RLIMIT_MEMLOCK` or physical memory ceiling.
     MemlockExceeded,
     /// Build or fetch failed for this runtime revision.

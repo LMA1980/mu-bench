@@ -11,14 +11,20 @@ use chrono::Utc;
 use mu_bench_schema::{
     BatchIndex, BatchLifecycleState, BatchProgressReport, BatchReport, BatchSummary,
     CellProgressStatus, EvalDatasetItem, EvalItemResponse, FilterState, HardwareTargetSummary,
-    ModelCatalog, ModelEntry, ProgressInit, ResultStatus, RuntimeBuildRecord, RuntimeEntry,
-    RuntimeModelResult, RuntimeProfileSpec, RuntimeRegistry, SanitizerConfig, SourceProvenance,
-    StageSplitMetrics, TechnicalConfig, VerificationMetrics, WorkflowTiming,
-    assert_zero_machine_leakage, export_results_csv, parse_eval_suite_jsonl,
-    render_reproduce_commands, rescore_verification, sanitize_json_value, sanitize_text,
-    score_verification,
+    ModalityEvalItem, ModelCatalog, ModelEntry, ProgressInit, ResultStatus, ReviewArtifactKind,
+    ReviewArtifactRef, RuntimeBuildRecord, RuntimeEntry, RuntimeModelResult, RuntimeProfileSpec,
+    RuntimeRegistry, SanitizerConfig, SourceProvenance, StageSplitMetrics, TechnicalConfig,
+    VerificationMetrics, WorkflowTiming, assert_zero_machine_leakage, export_results_csv,
+    parse_eval_suite_jsonl, parse_modality_eval_suite_jsonl, render_reproduce_commands,
+    rescore_modality_verification, rescore_verification, sanitize_json_value, sanitize_text,
+    score_verification, validate_artifact_rel_path, validate_glb_or_ply_bytes,
+    validate_png_or_webp_bytes, validate_svg_security_and_xml, validate_wav_signal_bytes,
 };
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+const DEFAULT_MAX_REVIEW_ARTIFACT_MIB: u64 = 8;
+const MAX_REVIEW_ARTIFACTS_PER_CELL: usize = 8;
 
 use crate::progress::{self, ProgressPublisher};
 use crate::s3::{self, S3Config};
@@ -88,6 +94,18 @@ pub fn validate_config(config_dir: &Path) -> Result<(RuntimeRegistry, ModelCatal
         .with_context(|| format!("failed reading {}", eval_path.display()))?;
     parse_eval_suite_jsonl(&eval_raw)
         .with_context(|| format!("invalid eval suite {}", eval_path.display()))?;
+
+    let modality_eval_path = config_dir.join("modality_eval_suite.jsonl");
+    if modality_eval_path.is_file() {
+        let mod_raw = fs::read_to_string(&modality_eval_path)
+            .with_context(|| format!("failed reading {}", modality_eval_path.display()))?;
+        parse_modality_eval_suite_jsonl(&mod_raw).with_context(|| {
+            format!(
+                "invalid modality eval suite {}",
+                modality_eval_path.display()
+            )
+        })?;
+    }
 
     for rt in registry.enabled_runtimes() {
         let wf_dir = repo_root.join(&rt.workflow_dir);
@@ -992,35 +1010,73 @@ fn evaluate_model_for_profile(
     Ok((cell, CellEvalOutcome::Executed))
 }
 
+fn build_refusal_result(
+    model: &ModelEntry,
+    prep: &PreparedProfile<'_>,
+    status: ResultStatus,
+    diagnostic: String,
+    run_timing: WorkflowTiming,
+) -> RuntimeModelResult {
+    RuntimeModelResult {
+        model_id: model.id.clone(),
+        display_name: model.display_name.clone(),
+        wave: model.wave,
+        modality: Some(model.modality),
+        family: model.family.clone(),
+        architecture: model.architecture.clone(),
+        quantization: model.quantization.clone(),
+        size_gib: model.size_gib,
+        runtime_id: prep.rt.id.clone(),
+        profile_id: prep.profile.id.clone(),
+        status,
+        diagnostic: Some(diagnostic),
+        stages: None,
+        verification: None,
+        run_timing,
+    }
+}
+
 fn static_refusal_cell(
     model: &ModelEntry,
     prep: &PreparedProfile<'_>,
 ) -> Option<RuntimeModelResult> {
     if let Some(err_msg) = &prep.build_err {
-        return Some(RuntimeModelResult {
-            model_id: model.id.clone(),
-            display_name: model.display_name.clone(),
-            wave: model.wave,
-            family: model.family.clone(),
-            architecture: model.architecture.clone(),
-            quantization: model.quantization.clone(),
-            size_gib: model.size_gib,
-            runtime_id: prep.rt.id.clone(),
-            profile_id: prep.profile.id.clone(),
-            status: ResultStatus::BuildFailed,
-            diagnostic: Some(err_msg.clone()),
-            stages: None,
-            verification: None,
-            run_timing: WorkflowTiming {
-                fetch_duration_ms: prep.fetch_ms,
-                build_duration_ms: prep.build_ms,
-                install_duration_ms: prep.install_ms,
-                configure_duration_ms: prep.cfg_ms,
-                runtime_only_duration_ms: 0,
-                total_duration_ms: 0,
-            }
-            .with_summed_total(),
-        });
+        let timing = WorkflowTiming {
+            fetch_duration_ms: prep.fetch_ms,
+            build_duration_ms: prep.build_ms,
+            install_duration_ms: prep.install_ms,
+            configure_duration_ms: prep.cfg_ms,
+            runtime_only_duration_ms: 0,
+            total_duration_ms: 0,
+        }
+        .with_summed_total();
+        return Some(build_refusal_result(
+            model,
+            prep,
+            ResultStatus::BuildFailed,
+            err_msg.clone(),
+            timing,
+        ));
+    }
+    if !prep.rt.allows_modality(model.modality) {
+        let allowed: Vec<&str> = prep
+            .rt
+            .supported_modalities
+            .iter()
+            .map(|m| m.as_str())
+            .collect();
+        return Some(build_refusal_result(
+            model,
+            prep,
+            ResultStatus::UnsupportedModality,
+            format!(
+                "{} does not support modality '{}' (allowed: {})",
+                prep.rt.id,
+                model.modality.as_str(),
+                allowed.join(", ")
+            ),
+            WorkflowTiming::default(),
+        ));
     }
     if model.is_structurally_unsupported_for(&prep.rt.id)
         && let Some(reason) = &model.structural_unsupported_reason
@@ -1030,61 +1086,36 @@ fn static_refusal_cell(
         } else {
             ResultStatus::UnsupportedArch
         };
-        return Some(RuntimeModelResult {
-            model_id: model.id.clone(),
-            display_name: model.display_name.clone(),
-            wave: model.wave,
-            family: model.family.clone(),
-            architecture: model.architecture.clone(),
-            quantization: model.quantization.clone(),
-            size_gib: model.size_gib,
-            runtime_id: prep.rt.id.clone(),
-            profile_id: prep.profile.id.clone(),
-            status: st,
-            diagnostic: Some(reason.clone()),
-            stages: None,
-            verification: None,
-            run_timing: WorkflowTiming::default(),
-        });
+        return Some(build_refusal_result(
+            model,
+            prep,
+            st,
+            reason.clone(),
+            WorkflowTiming::default(),
+        ));
     }
     if !prep.rt.allows_quantization(&model.quantization) {
-        return Some(RuntimeModelResult {
-            model_id: model.id.clone(),
-            display_name: model.display_name.clone(),
-            wave: model.wave,
-            family: model.family.clone(),
-            architecture: model.architecture.clone(),
-            quantization: model.quantization.clone(),
-            size_gib: model.size_gib,
-            runtime_id: prep.rt.id.clone(),
-            profile_id: prep.profile.id.clone(),
-            status: ResultStatus::UnsupportedQuant,
-            diagnostic: Some(format!(
+        return Some(build_refusal_result(
+            model,
+            prep,
+            ResultStatus::UnsupportedQuant,
+            format!(
                 "{} is gated strictly to ternary quantizations ({}); checkpoint uses {}",
                 prep.rt.id,
                 prep.rt.supported_quantizations.join(", "),
                 model.quantization
-            )),
-            stages: None,
-            verification: None,
-            run_timing: WorkflowTiming::default(),
-        });
+            ),
+            WorkflowTiming::default(),
+        ));
     }
-    prep.cfg_err.as_ref().map(|cfg_err_msg| RuntimeModelResult {
-        model_id: model.id.clone(),
-        display_name: model.display_name.clone(),
-        wave: model.wave,
-        family: model.family.clone(),
-        architecture: model.architecture.clone(),
-        quantization: model.quantization.clone(),
-        size_gib: model.size_gib,
-        runtime_id: prep.rt.id.clone(),
-        profile_id: prep.profile.id.clone(),
-        status: ResultStatus::RuntimeError,
-        diagnostic: Some(cfg_err_msg.clone()),
-        stages: None,
-        verification: None,
-        run_timing: WorkflowTiming::default(),
+    prep.cfg_err.as_ref().map(|cfg_err_msg| {
+        build_refusal_result(
+            model,
+            prep,
+            ResultStatus::RuntimeError,
+            cfg_err_msg.clone(),
+            WorkflowTiming::default(),
+        )
     })
 }
 
@@ -1110,10 +1141,41 @@ fn build_executed_cell(
         Ok(()) => {
             let measured: MeasuredOutput =
                 read_json_or_default(&model_out.join("stage_metrics.json"));
+            let mut verification = measured.verification;
+            let batch_dir = ctx.opts.work_dir.join("batches").join(&ctx.opts.batch_id);
+            let harvested = harvest_review_artifacts(
+                model_out,
+                &batch_dir,
+                &prep.rt.id,
+                &prep.profile.id,
+                &model.id,
+            );
+            if !harvested.is_empty() {
+                let v = verification.get_or_insert_with(VerificationMetrics::default);
+                if let Some(first) = v.items.first_mut() {
+                    for art in harvested {
+                        if !first.artifacts.iter().any(|a| a.sha256 == art.sha256) {
+                            first.artifacts.push(art);
+                        }
+                    }
+                } else {
+                    v.items.push(mu_bench_schema::EvalItemVerdict {
+                        id: format!("{}_sample", model.id),
+                        output: String::new(),
+                        passed: measured.status.is_supported(),
+                        modality: Some(model.modality),
+                        metric_name: None,
+                        metric_value: None,
+                        threshold: None,
+                        artifacts: harvested,
+                    });
+                }
+            }
             RuntimeModelResult {
                 model_id: model.id.clone(),
                 display_name: model.display_name.clone(),
                 wave: model.wave,
+                modality: Some(model.modality),
                 family: model.family.clone(),
                 architecture: model.architecture.clone(),
                 quantization: model.quantization.clone(),
@@ -1125,7 +1187,7 @@ fn build_executed_cell(
                     .diagnostic
                     .map(|d| sanitize_text(&d, ctx.sanitizer)),
                 stages: measured.stages,
-                verification: measured.verification,
+                verification,
                 run_timing: timing,
             }
         }
@@ -1133,6 +1195,7 @@ fn build_executed_cell(
             model_id: model.id.clone(),
             display_name: model.display_name.clone(),
             wave: model.wave,
+            modality: Some(model.modality),
             family: model.family.clone(),
             architecture: model.architecture.clone(),
             quantization: model.quantization.clone(),
@@ -1194,6 +1257,7 @@ fn build_snapshot_report(
     } else {
         eval_suite.to_vec()
     };
+    let modality_eval_suite = prev_report.map_or_else(Vec::new, |p| p.modality_eval_suite.clone());
     BatchReport {
         schema_version: "1.0.0".to_string(),
         batch_id: batch_id.to_string(),
@@ -1202,6 +1266,7 @@ fn build_snapshot_report(
         runtimes: merge_runtimes(prev_report, build_records, registry),
         models: merge_models(prev_report, selected_models, catalog),
         eval_suite: resolved_suite,
+        modality_eval_suite,
         results: merge_results(prev_report, results, registry, catalog),
     }
 }
@@ -1227,15 +1292,37 @@ pub fn rescore_existing_batch(
         .with_context(|| format!("failed reading eval suite {}", eval_path.display()))?;
     let eval_suite = parse_eval_suite_jsonl(&eval_raw)
         .with_context(|| format!("invalid eval suite {}", eval_path.display()))?;
+    let modality_eval_path = config_dir.join("modality_eval_suite.jsonl");
+    let modality_eval_suite: Vec<ModalityEvalItem> = if modality_eval_path.is_file() {
+        let mod_raw = fs::read_to_string(&modality_eval_path)
+            .with_context(|| format!("failed reading {}", modality_eval_path.display()))?;
+        parse_modality_eval_suite_jsonl(&mod_raw).with_context(|| {
+            format!(
+                "invalid modality eval suite {}",
+                modality_eval_path.display()
+            )
+        })?
+    } else {
+        Vec::new()
+    };
 
     let batch_dir = work_dir.join("batches").join(batch_id);
     let mut report = load_existing_batch_report(&batch_dir)
         .with_context(|| format!("no existing batch report found in {}", batch_dir.display()))?;
+    let model_modalities: HashMap<String, mu_bench_schema::ModelModality> = report
+        .models
+        .iter()
+        .map(|m| (m.id.clone(), m.modality))
+        .collect();
 
     for result in &mut report.results {
         if !result.status.is_supported() {
             continue;
         }
+        let modality = result
+            .modality
+            .or_else(|| model_modalities.get(&result.model_id).copied())
+            .unwrap_or(mu_bench_schema::ModelModality::CausalLm);
         let missing_items = result
             .verification
             .as_ref()
@@ -1272,13 +1359,18 @@ pub fn rescore_existing_batch(
             }
         }
         if let Some(prev_verif) = &result.verification {
-            if let Some(updated) = rescore_verification(&eval_suite, prev_verif) {
+            if let Some(updated) =
+                rescore_modality_verification(&modality_eval_suite, modality, prev_verif)
+            {
+                result.verification = Some(updated);
+            } else if let Some(updated) = rescore_verification(&eval_suite, prev_verif) {
                 result.verification = Some(updated);
             }
         }
     }
 
     report.eval_suite = eval_suite;
+    report.modality_eval_suite = modality_eval_suite;
     report.generated_at_utc = Utc::now().to_rfc3339();
     let sanitizer = build_sanitizer_config(work_dir);
     finalize_and_publish_batch(&report, work_dir, &sanitizer, publish_s3)
@@ -1386,6 +1478,7 @@ fn write_and_publish_batch_artifacts(
 
     let index_json = update_batch_index(&batches_root, &report, sanitizer, s3_cfg)?;
 
+    let artifacts_dir = batch_dir.join("artifacts");
     if let Some(cfg) = s3_cfg {
         let res = upload_batch_to_s3(
             cfg,
@@ -1396,6 +1489,7 @@ fn write_and_publish_batch_artifacts(
             &index_json,
             &repro_dir,
             &locks_dir,
+            &artifacts_dir,
             include_static_dirs,
         );
         if strict_s3 {
@@ -1539,6 +1633,7 @@ fn upload_batch_to_s3(
     index_json: &str,
     repro_dir: &Path,
     locks_dir: &Path,
+    artifacts_dir: &Path,
     include_static_dirs: bool,
 ) -> Result<()> {
     s3::put_object(
@@ -1579,12 +1674,193 @@ fn upload_batch_to_s3(
             }
         }
     }
+    if artifacts_dir.is_dir() {
+        upload_artifacts_recursive(cfg, batch_id, artifacts_dir, artifacts_dir)?;
+    }
     s3::put_object(
         cfg,
         "batches/index.json",
         "application/json",
         index_json.as_bytes(),
     )
+}
+
+fn upload_artifacts_recursive(
+    cfg: &S3Config,
+    batch_id: &str,
+    root: &Path,
+    cur: &Path,
+) -> Result<()> {
+    for entry in fs::read_dir(cur)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            upload_artifacts_recursive(cfg, batch_id, root, &path)?;
+        } else if path.is_file() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                let rel_posix = rel.to_string_lossy().replace('\\', "/");
+                let rel_key = format!("artifacts/{rel_posix}");
+                if validate_artifact_rel_path(&rel_key) {
+                    let mime = artifact_mime_for_path(&path);
+                    s3::put_object(
+                        cfg,
+                        &format!("batches/{batch_id}/{rel_key}"),
+                        mime,
+                        &fs::read(&path)?,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn max_review_artifact_bytes() -> u64 {
+    let mib = std::env::var("MU_BENCH_MAX_ARTIFACT_MIB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(DEFAULT_MAX_REVIEW_ARTIFACT_MIB, |v| v.clamp(1, 16));
+    mib.saturating_mul(1024 * 1024)
+}
+
+fn sanitize_path_segment(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn artifact_mime_and_kind(path: &Path) -> Option<(&'static str, ReviewArtifactKind)> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())?
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "wav" => Some(("audio/wav", ReviewArtifactKind::Audio)),
+        "flac" => Some(("audio/flac", ReviewArtifactKind::Audio)),
+        "png" => Some(("image/png", ReviewArtifactKind::Image)),
+        "webp" => Some(("image/webp", ReviewArtifactKind::Image)),
+        "svg" => Some(("image/svg+xml", ReviewArtifactKind::Svg)),
+        "mp4" => Some(("video/mp4", ReviewArtifactKind::Video)),
+        "webm" => Some(("video/webm", ReviewArtifactKind::Video)),
+        "glb" => Some(("model/gltf-binary", ReviewArtifactKind::Model3d)),
+        "ply" => Some(("text/plain", ReviewArtifactKind::Model3d)),
+        "json" => Some(("application/json", ReviewArtifactKind::JsonOverlay)),
+        _ => None,
+    }
+}
+
+fn artifact_mime_for_path(path: &Path) -> &'static str {
+    artifact_mime_and_kind(path).map_or("application/octet-stream", |(m, _)| m)
+}
+
+fn harvest_review_artifacts(
+    model_out: &Path,
+    batch_dir: &Path,
+    runtime_id: &str,
+    profile_id: &str,
+    model_id: &str,
+) -> Vec<ReviewArtifactRef> {
+    let src_dir = model_out.join("artifacts");
+    if !src_dir.is_dir() {
+        return Vec::new();
+    }
+    let max_bytes = max_review_artifact_bytes();
+    let bucket_dir = format!(
+        "{}__{}__{}",
+        sanitize_path_segment(runtime_id),
+        sanitize_path_segment(profile_id),
+        sanitize_path_segment(model_id)
+    );
+    let dst_dir = batch_dir.join("artifacts").join(&bucket_dir);
+    let Ok(entries) = fs::read_dir(&src_dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    files.sort();
+
+    let mut out = Vec::new();
+    for path in files {
+        if out.len() >= MAX_REVIEW_ARTIFACTS_PER_CELL {
+            break;
+        }
+        let Some((mime, kind)) = artifact_mime_and_kind(&path) else {
+            continue;
+        };
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() == 0 || meta.len() > max_bytes {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let mut preview_points_3d = Vec::new();
+        match kind {
+            ReviewArtifactKind::Svg => {
+                let Ok(text) = std::str::from_utf8(&bytes) else {
+                    continue;
+                };
+                if validate_svg_security_and_xml(text).is_err() {
+                    continue;
+                }
+            }
+            ReviewArtifactKind::Audio if mime == "audio/wav" => {
+                if validate_wav_signal_bytes(&bytes).is_err() {
+                    continue;
+                }
+            }
+            ReviewArtifactKind::Image => {
+                if validate_png_or_webp_bytes(&bytes).is_err() {
+                    continue;
+                }
+            }
+            ReviewArtifactKind::Model3d => {
+                let Ok(pts) = validate_glb_or_ply_bytes(&bytes) else {
+                    continue;
+                };
+                preview_points_3d = pts;
+            }
+            _ => {}
+        }
+        let safe_name = sanitize_path_segment(fname);
+        let rel_path = format!("artifacts/{bucket_dir}/{safe_name}");
+        if !validate_artifact_rel_path(&rel_path) {
+            continue;
+        }
+        if fs::create_dir_all(&dst_dir).is_err() {
+            continue;
+        }
+        if fs::write(dst_dir.join(&safe_name), &bytes).is_err() {
+            continue;
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        let sha256 = hex::encode(hasher.finalize());
+        out.push(ReviewArtifactRef {
+            kind,
+            rel_path,
+            mime_type: mime.to_string(),
+            sha256,
+            byte_len: bytes.len() as u64,
+            caption: Some(safe_name),
+            boxes: Vec::new(),
+            preview_points_3d,
+        });
+    }
+    out
 }
 
 fn empty_index(latest: &str) -> BatchIndex {
@@ -1658,6 +1934,11 @@ fn run_workflow_step(
         if ds.is_file() {
             cmd.env("MU_BENCH_EVAL_DATASET", ds);
         }
+        if let Some(mod_ds) = ds.parent().map(|p| p.join("modality_eval_suite.jsonl")) {
+            if mod_ds.is_file() {
+                cmd.env("MU_BENCH_MODALITY_EVAL_DATASET", mod_ds);
+            }
+        }
     }
     if let Some(p) = profile {
         cmd.env("MU_BENCH_PROFILE_ID", &p.id)
@@ -1690,6 +1971,9 @@ fn run_workflow_step(
             );
         if let Some(tag) = &m.ollama_tag {
             cmd.env("MU_BENCH_OLLAMA_TAG", tag);
+        }
+        if let Some(wl) = &m.workload {
+            cmd.env("MU_BENCH_WORKLOAD_JSON", serde_json::to_string(wl)?);
         }
     }
 
@@ -1895,6 +2179,7 @@ fn recover_uncheckpointed_cells_into_report(
                 model_id: model.id.clone(),
                 display_name: model.display_name.clone(),
                 wave: model.wave,
+                modality: Some(model.modality),
                 family: model.family.clone(),
                 architecture: model.architecture.clone(),
                 quantization: model.quantization.clone(),
@@ -1921,6 +2206,7 @@ fn recover_uncheckpointed_cells_into_report(
         runtimes: Vec::new(),
         models: Vec::new(),
         eval_suite: Vec::new(),
+        modality_eval_suite: Vec::new(),
         results: Vec::new(),
     });
     base.results.extend(recovered);
@@ -2056,8 +2342,9 @@ mod tests {
     use std::fs;
 
     use mu_bench_schema::{
-        BatchReport, HardwareTargetSummary, ResultStatus, RuntimeBuildRecord, RuntimeModelResult,
-        SourceProvenance, TechnicalConfig, WorkflowTiming,
+        BatchReport, HardwareTargetSummary, ModelEntry, ResultStatus, ReviewArtifactKind,
+        RuntimeBuildRecord, RuntimeEntry, RuntimeModelResult, RuntimeProfileSpec, SourceProvenance,
+        TechnicalConfig, VerificationMetrics, WorkflowTiming,
     };
 
     use super::{RunOptions, load_existing_batch_report, run_campaign, validate_config};
@@ -2091,6 +2378,7 @@ mod tests {
             model_id: model_id.to_string(),
             display_name: model_id.to_string(),
             wave: 1,
+            modality: None,
             family: "Test".to_string(),
             architecture: "qwen2".to_string(),
             quantization: "Q4_K_M".to_string(),
@@ -2243,6 +2531,7 @@ esac
             ],
             models: cat.models.clone(),
             eval_suite: Vec::new(),
+            modality_eval_suite: Vec::new(),
             results: vec![
                 sample_result("m1", "rt-a", "p1", ResultStatus::Skipped, Some("stale-a")),
                 sample_result("m1", "rt-b", "p1", ResultStatus::Supported, None),
@@ -2315,6 +2604,7 @@ esac
             runtimes: vec![sample_runtime_record("rt-b", "p1")],
             models: cat.models.clone(),
             eval_suite: Vec::new(),
+            modality_eval_suite: Vec::new(),
             results: vec![
                 sample_result(
                     "m1",
@@ -2662,6 +2952,7 @@ esac
             runtimes: vec![sample_runtime_record("rt-a", "p1"), failed_rt],
             models: cat.models,
             eval_suite: Vec::new(),
+            modality_eval_suite: Vec::new(),
             results: vec![sample_result(
                 "m1",
                 "rt-b",
@@ -2863,6 +3154,201 @@ esac
         assert_eq!(verif.eval_items_passed, Some(5));
         assert_eq!(verif.ifeval_pct, Some(100.0));
         assert!(verif.items.iter().find(|i| i.id == "if_1").unwrap().passed);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multimodal_artifact_harvest_and_xss_svg_rejection_work() {
+        let root =
+            std::env::temp_dir().join(format!("mu_bench_m12_artifact_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let model_out = root.join("model_out");
+        let art_src = model_out.join("artifacts");
+        let batch_dir = root.join("batches").join("2026-12");
+        fs::create_dir_all(&art_src).unwrap();
+        fs::create_dir_all(&batch_dir).unwrap();
+
+        fs::write(
+            art_src.join("01_safe.svg"),
+            "<svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"/></svg>",
+        )
+        .unwrap();
+        fs::write(
+            art_src.join("02_evil.svg"),
+            "<svg viewBox=\"0 0 10 10\"><path d=\"M0 0\"/><script>alert(1)</script></svg>",
+        )
+        .unwrap();
+        fs::write(
+            art_src.join("03_cube.ply"),
+            "ply\nformat ascii 1.0\nelement vertex 2\nend_header\n0 0 0\n4 0 0\n",
+        )
+        .unwrap();
+        fs::write(art_src.join("04_big.png"), vec![0_u8; 9 * 1024 * 1024]).unwrap();
+
+        let harvested = super::harvest_review_artifacts(
+            &model_out,
+            &batch_dir,
+            "jero-engine",
+            "x100-rvv",
+            "m1",
+        );
+        assert_eq!(harvested.len(), 2);
+        assert_eq!(harvested[0].kind, ReviewArtifactKind::Svg);
+        assert!(harvested[0].rel_path.ends_with("01_safe.svg"));
+        assert_eq!(harvested[1].kind, ReviewArtifactKind::Model3d);
+        assert_eq!(harvested[1].preview_points_3d.len(), 2);
+        assert!(
+            !batch_dir
+                .join("artifacts/jero-engine__x100-rvv__m1/02_evil.svg")
+                .exists()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multimodal_static_refusal_gates_unsupported_modality() {
+        let root =
+            std::env::temp_dir().join(format!("mu_bench_m12_gating_test_{}", std::process::id()));
+        let rt = RuntimeEntry {
+            id: "whisper-cpp".to_string(),
+            display_name: "whisper.cpp".to_string(),
+            enabled: true,
+            source_kind: mu_bench_schema::SourceKind::Git,
+            repo_url: "https://github.com/ggml-org/whisper.cpp.git".to_string(),
+            branch: "master".to_string(),
+            workflow_dir: "runtimes/whisper-cpp".to_string(),
+            license: "MIT".to_string(),
+            category: "cpp-rvv-audio".to_string(),
+            compiler_toolchain: "gcc".to_string(),
+            compile_flags: Vec::new(),
+            profiles: Vec::new(),
+            companion_repos: Vec::new(),
+            supported_quantizations: Vec::new(),
+            supported_modalities: vec![mu_bench_schema::ModelModality::AudioUnderstanding],
+        };
+        let prof = RuntimeProfileSpec {
+            id: "x100-rvv".to_string(),
+            display_name: "X100".to_string(),
+            cpu_cluster: "X100".to_string(),
+            cpu_affinity_mask: "0x00FF".to_string(),
+            threads: 8,
+            vlen_bits: 256,
+            ime_matrix: false,
+            runtime_flags: Vec::new(),
+        };
+        let prep = super::PreparedProfile {
+            rt: &rt,
+            profile: &prof,
+            src_dir: root.clone(),
+            build_dir: root.clone(),
+            stage_dir: root.clone(),
+            prof_out: root.clone(),
+            wf_sh: root.join("workflow.sh"),
+            fetch_ms: 0,
+            build_ms: 0,
+            install_ms: 0,
+            cfg_ms: 0,
+            build_err: None,
+            cfg_err: None,
+            provenance: SourceProvenance::default(),
+            tech_cfg: TechnicalConfig::default(),
+            runtime_only_sum_ms: 0,
+        };
+        let model = ModelEntry {
+            id: "wan2.1".to_string(),
+            display_name: "Wan2.1".to_string(),
+            wave: 8,
+            family: "Video".to_string(),
+            architecture: "wan21-dit".to_string(),
+            quantization: "Q4_K_M".to_string(),
+            format: "GGUF".to_string(),
+            size_gib: 2.4,
+            active_params_b: 1.3,
+            checkpoint_filename: "wan2.1.gguf".to_string(),
+            upstream_hf_repo: String::new(),
+            ollama_tag: None,
+            source_license: "Apache-2.0".to_string(),
+            modality: mu_bench_schema::ModelModality::TextToVideo,
+            default_n_ctx: 2048,
+            prompt_tokens: vec![64],
+            gen_tokens: 1,
+            structural_unsupported_reason: None,
+            structural_unsupported_except_runtimes: Vec::new(),
+            workload: None,
+        };
+        let refused = super::static_refusal_cell(&model, &prep).expect("modality refusal");
+        assert_eq!(refused.status, ResultStatus::UnsupportedModality);
+        assert_eq!(
+            refused.modality,
+            Some(mu_bench_schema::ModelModality::TextToVideo)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multimodal_rescore_batch_updates_metric_verdicts() {
+        let root =
+            std::env::temp_dir().join(format!("mu_bench_m12_rescore_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cfg_dir = root.join("config");
+        let work_dir = root.join("work");
+        let batch_dir = work_dir.join("batches").join("2026-12");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::create_dir_all(&batch_dir).unwrap();
+        write_test_eval_suite(&cfg_dir);
+        fs::write(
+            cfg_dir.join("modality_eval_suite.jsonl"),
+            r#"{"id":"tts_1","modality":"text_to_speech","prompt":"hi","metric_name":"wer","pass_threshold":0.10,"lower_is_better":true,"source_license":"CC0-1.0","contamination_status":"verified_clean"}"#,
+        )
+        .unwrap();
+
+        let mut res = sample_result(
+            "kokoro-82m",
+            "sherpa-onnx",
+            "x100-rvv",
+            ResultStatus::Supported,
+            None,
+        );
+        res.modality = Some(mu_bench_schema::ModelModality::TextToSpeech);
+        res.verification = Some(VerificationMetrics {
+            repeats: 3,
+            deterministic: true,
+            items: vec![mu_bench_schema::EvalItemVerdict {
+                id: "tts_1".to_string(),
+                output: "hi".to_string(),
+                passed: true,
+                modality: Some(mu_bench_schema::ModelModality::TextToSpeech),
+                metric_name: Some("wer".to_string()),
+                metric_value: Some(0.14),
+                threshold: Some(0.20),
+                artifacts: Vec::new(),
+            }],
+            ..VerificationMetrics::default()
+        });
+        let report = BatchReport {
+            schema_version: "1.0.0".to_string(),
+            batch_id: "2026-12".to_string(),
+            generated_at_utc: "2026-12-19T00:00:00Z".to_string(),
+            hardware_target: HardwareTargetSummary::default(),
+            runtimes: Vec::new(),
+            models: Vec::new(),
+            eval_suite: Vec::new(),
+            modality_eval_suite: Vec::new(),
+            results: vec![res],
+        };
+        fs::write(
+            batch_dir.join("results.json"),
+            serde_json::to_string_pretty(&report).unwrap(),
+        )
+        .unwrap();
+
+        let rescored =
+            super::rescore_existing_batch("2026-12", &cfg_dir, &work_dir, false, false).unwrap();
+        let v = rescored.results[0].verification.as_ref().unwrap();
+        assert_eq!(v.eval_items_passed, Some(0));
+        assert!(!v.items[0].passed);
 
         let _ = fs::remove_dir_all(&root);
     }

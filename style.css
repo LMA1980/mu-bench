@@ -752,6 +752,173 @@ a:hover {
   text-decoration: none;
 }
 
+.modality-pills {
+  display: flex;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  gap: 8px;
+  padding-bottom: 4px;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+}
+
+.modality-pill {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  cursor: pointer;
+  background: var(--panel);
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 12px;
+}
+
+.modality-pill.active {
+  color: var(--text);
+  border-color: var(--accent);
+  background: rgba(88, 166, 255, 0.18);
+}
+
+.cap-cell {
+  text-align: center;
+  min-width: 128px;
+  white-space: nowrap;
+}
+
+.metric-pill {
+  display: inline-block;
+  margin-top: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--accent);
+  background: rgba(88, 166, 255, 0.1);
+  border: 1px solid rgba(88, 166, 255, 0.35);
+  border-radius: 4px;
+  padding: 2px 6px;
+}
+
+.review-artifacts-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 8px;
+  max-width: 420px;
+}
+
+.review-artifact-card {
+  background: #090d13;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.review-artifact-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.dl-btn-inline {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  border: 1px solid rgba(88, 166, 255, 0.35);
+  border-radius: 4px;
+  padding: 2px 7px;
+  white-space: nowrap;
+}
+
+.dl-btn-inline:hover {
+  background: rgba(88, 166, 255, 0.12);
+  text-decoration: none;
+}
+
+.review-audio {
+  width: 100%;
+  max-width: 380px;
+  height: 36px;
+}
+
+.review-video {
+  width: 100%;
+  max-width: 380px;
+  max-height: 240px;
+  border-radius: 4px;
+  background: #000;
+}
+
+.review-image-stage {
+  position: relative;
+  display: inline-block;
+  width: 100%;
+  max-width: 380px;
+  border-radius: 4px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+
+.review-image {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.review-box-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.review-svg-sandbox {
+  width: 100%;
+  max-width: 380px;
+  height: 220px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: #ffffff;
+}
+
+.review-xml-details {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.review-xml-details summary {
+  cursor: pointer;
+  color: var(--accent);
+  margin-bottom: 4px;
+}
+
+.review-3d-strip {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+
+.review-3d-pane {
+  margin: 0;
+  text-align: center;
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.review-3d-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
 @keyframes pulse-proc {
   0%, 100% {
     opacity: 1;

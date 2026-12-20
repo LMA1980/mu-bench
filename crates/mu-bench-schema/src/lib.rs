@@ -14,12 +14,16 @@ pub mod sanitize;
 
 pub use config::{
     CompanionRepoSpec, ModelCatalog, ModelEntry, ModelModality, RuntimeEntry, RuntimeProfileSpec,
-    RuntimeRegistry, SourceKind,
+    RuntimeRegistry, SourceKind, WorkloadSpec,
 };
 pub use error::SchemaError;
 pub use eval::{
-    EvalDatasetItem, EvalItemResponse, PILLAR_SUITES, default_eval_suite, parse_eval_suite_jsonl,
-    rescore_verification, score_eval_item, score_verification,
+    EvalDatasetItem, EvalItemResponse, ModalityEvalItem, ModalityEvalResponse, PILLAR_SUITES,
+    default_eval_suite, default_modality_eval_suite, parse_eval_suite_jsonl,
+    parse_modality_eval_suite_jsonl, rescore_modality_verification, rescore_verification,
+    score_eval_item, score_modality_verification, score_verification, validate_artifact_rel_path,
+    validate_glb_or_ply_bytes, validate_png_or_webp_bytes, validate_svg_security_and_xml,
+    validate_wav_signal_bytes,
 };
 pub use filter::{FilterState, StatusFilter, cmp_model_runtime_key, cmp_model_then_runtime};
 pub use history::{
@@ -28,8 +32,9 @@ pub use history::{
 };
 pub use metrics::{
     ComputeStageMetrics, DecodeStageMetrics, EvalItemVerdict, LoadStageMetrics,
-    PrefillStageMetrics, ResultStatus, StageSplitMetrics, StatSummary, VerificationMetrics,
-    WorkflowTiming,
+    ModalityPipelineMetrics, PrefillStageMetrics, ResultStatus, ReviewArtifactKind,
+    ReviewArtifactRef, SpatialBoxOverlay, StageSplitMetrics, StatSummary, ThroughputUnit,
+    VerificationMetrics, WorkflowTiming,
 };
 pub use progress::{
     BatchLifecycleState, BatchProgressReport, CellProgressStatus, ProgressCell, ProgressInit,
@@ -128,6 +133,7 @@ mod tests {
                     tpot_ms: StatSummary::from_samples(&[1000.0 / decode_tps]),
                     decode_tok_per_s: StatSummary::from_samples(&[decode_tps]),
                 },
+                modality_pipeline: None,
             })
         } else {
             None
@@ -136,6 +142,7 @@ mod tests {
             model_id: model_id.to_string(),
             display_name: format!("Model {model_id}"),
             wave: 1,
+            modality: None,
             family: "Test".to_string(),
             architecture: "qwen2".to_string(),
             quantization: "Q4_K_M".to_string(),
@@ -225,6 +232,7 @@ mod tests {
             ],
             models: Vec::new(),
             eval_suite: Vec::new(),
+            modality_eval_suite: Vec::new(),
             results: vec![
                 synthetic_result("m1", "rt-a", 120.0, 25.0, ResultStatus::Supported),
                 synthetic_result("m1", "rt-b", 40.0, 10.0, ResultStatus::Supported),
@@ -299,6 +307,7 @@ mod tests {
             ],
             models: Vec::new(),
             eval_suite: Vec::new(),
+            modality_eval_suite: Vec::new(),
             results: vec![r1, r2, r3, r4, r5],
         };
         let index = BatchIndex {
@@ -435,6 +444,7 @@ mod tests {
                 "TL1".to_string(),
                 "TL2".to_string(),
             ],
+            supported_modalities: Vec::new(),
         };
         assert!(rt.allows_quantization("i2_s"));
         assert!(rt.allows_quantization("I2_S"));
@@ -523,6 +533,7 @@ mod tests {
             )],
             models: Vec::new(),
             eval_suite: Vec::new(),
+            modality_eval_suite: Vec::new(),
             results: vec![cur_res],
         };
         let base = BatchReport {
@@ -563,6 +574,7 @@ mod tests {
             ],
             models: Vec::new(),
             eval_suite: Vec::new(),
+            modality_eval_suite: Vec::new(),
             results: vec![r1, r2],
         };
 
@@ -630,5 +642,181 @@ mod tests {
         assert_eq!(live.pending_cells, 0);
         assert_eq!(live.columns[0].status, CellProgressStatus::Finished);
         assert_eq!(live.columns[1].status, CellProgressStatus::Finished);
+    }
+
+    #[test]
+    fn modality_gating_workload_validation_and_media_verifiers_work() {
+        assert_eq!(ModelModality::ALL.len(), 13);
+        assert_eq!(
+            ModelModality::from_query_str("text_to_video"),
+            Some(ModelModality::TextToVideo)
+        );
+        assert_eq!(
+            ModelModality::TextToSpeech.primary_throughput_unit(),
+            ThroughputUnit::RealTimeFactor
+        );
+
+        let rt = RuntimeEntry {
+            id: "whisper-cpp".to_string(),
+            display_name: "whisper.cpp".to_string(),
+            enabled: true,
+            source_kind: SourceKind::Git,
+            repo_url: "https://github.com/ggml-org/whisper.cpp.git".to_string(),
+            branch: "master".to_string(),
+            workflow_dir: "runtimes/whisper-cpp".to_string(),
+            license: "MIT".to_string(),
+            category: "cpp-rvv".to_string(),
+            compiler_toolchain: "gcc".to_string(),
+            compile_flags: Vec::new(),
+            profiles: Vec::new(),
+            companion_repos: Vec::new(),
+            supported_quantizations: Vec::new(),
+            supported_modalities: vec![ModelModality::AudioUnderstanding],
+        };
+        assert!(rt.allows_modality(ModelModality::AudioUnderstanding));
+        assert!(!rt.allows_modality(ModelModality::TextToVideo));
+
+        let bad_wl = WorkloadSpec {
+            denoising_steps: Some(0),
+            ..WorkloadSpec::default()
+        };
+        assert!(bad_wl.validate().is_err());
+        let ok_wl = WorkloadSpec {
+            image_width: Some(512),
+            image_height: Some(512),
+            denoising_steps: Some(4),
+            ..WorkloadSpec::default()
+        };
+        assert!(ok_wl.validate().is_ok());
+
+        assert!(validate_artifact_rel_path("artifacts/sample/out.wav"));
+        assert!(!validate_artifact_rel_path("../secret.txt"));
+        assert!(!validate_artifact_rel_path("/etc/passwd"));
+        assert!(!validate_artifact_rel_path("artifacts/../escape.svg"));
+        assert!(!validate_artifact_rel_path("artifacts/a\\b.svg"));
+
+        assert!(
+            validate_svg_security_and_xml(
+                "<svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"/></svg>"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_svg_security_and_xml("<svg><path d=\"M0 0\"/><script>alert(1)</script></svg>")
+                .is_err()
+        );
+        assert!(
+            validate_svg_security_and_xml("<!DOCTYPE svg><svg><path d=\"M0 0\"/></svg>").is_err()
+        );
+        assert!(
+            validate_svg_security_and_xml("<svg><path d=\"M0 0\" onload=\"x()\"/></svg>").is_err()
+        );
+        assert!(
+            validate_svg_security_and_xml(
+                "<svg><path d=\"M0 0\"/><image href=\"https://evil.example/x\"/></svg>"
+            )
+            .is_err()
+        );
+
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&40_u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&[1, 0, 1, 0, 0x80, 0x3e, 0, 0, 0, 0x7d, 0, 0, 2, 0, 16, 0]);
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&4_u32.to_le_bytes());
+        wav.extend_from_slice(&[1, 2, 3, 4]);
+        assert!(validate_wav_signal_bytes(&wav).is_ok());
+
+        let mut silent_wav = wav;
+        silent_wav[44..48].fill(0);
+        assert!(validate_wav_signal_bytes(&silent_wav).is_err());
+
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        png.resize(32, 0);
+        assert_eq!(validate_png_or_webp_bytes(&png), Ok("image/png"));
+
+        let ply = b"ply\nformat ascii 1.0\nelement vertex 2\nend_header\n0 0 0\n2 0 0\n";
+        let pts = validate_glb_or_ply_bytes(ply).expect("ply points");
+        assert_eq!(pts.len(), 2);
+        assert!((pts[0][0] + 1.0).abs() < 1e-5);
+        assert!((pts[1][0] - 1.0).abs() < 1e-5);
+
+        let mut glb = Vec::new();
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2_u32.to_le_bytes());
+        glb.extend_from_slice(&12_u32.to_le_bytes());
+        assert!(validate_glb_or_ply_bytes(&glb).is_ok());
+    }
+
+    #[test]
+    fn modality_regression_and_eval_suite_scoring_work() {
+        // Regression report falls back to modality_pipeline.primary_throughput for non-LLM models
+        let mut cur_m = synthetic_result("tts1", "rt-a", 0.0, 0.0, ResultStatus::Supported);
+        cur_m.modality = Some(ModelModality::TextToSpeech);
+        if let Some(s) = cur_m.stages.as_mut() {
+            s.decode.decode_tok_per_s = StatSummary::default();
+            s.prefill.prefill_tok_per_s = StatSummary::default();
+            s.modality_pipeline = Some(ModalityPipelineMetrics {
+                primary_unit: ThroughputUnit::RealTimeFactor,
+                primary_throughput: StatSummary::from_samples(&[2.4]),
+                ..ModalityPipelineMetrics::default()
+            });
+        }
+        let mut base_m = cur_m.clone();
+        if let Some(s) = base_m.stages.as_mut() {
+            s.modality_pipeline = Some(ModalityPipelineMetrics {
+                primary_unit: ThroughputUnit::RealTimeFactor,
+                primary_throughput: StatSummary::from_samples(&[2.0]),
+                ..ModalityPipelineMetrics::default()
+            });
+        }
+        let cur_rep = BatchReport {
+            batch_id: "2026-12".to_string(),
+            results: vec![cur_m],
+            ..BatchReport::default()
+        };
+        let base_rep = BatchReport {
+            batch_id: "2026-11".to_string(),
+            results: vec![base_m],
+            ..BatchReport::default()
+        };
+        let cmp = compute_regression_report(&cur_rep, &base_rep);
+        assert_eq!(cmp.improved_count, 1);
+
+        let mod_suite = default_modality_eval_suite();
+        assert_ne!(mod_suite.len(), 0);
+        let svg_resp = vec![ModalityEvalResponse {
+            id: mod_suite
+                .iter()
+                .find(|i| i.modality == ModelModality::TextToGraphicVector)
+                .expect("svg item")
+                .id
+                .clone(),
+            output: "<svg viewBox=\"0 0 16 16\"><circle cx=\"8\" cy=\"8\" r=\"4\"/></svg>"
+                .to_string(),
+            metric_value: None,
+            passed: None,
+            artifacts: Vec::new(),
+        }];
+        let svg_verif = score_modality_verification(
+            &mod_suite,
+            ModelModality::TextToGraphicVector,
+            &svg_resp,
+            3,
+            true,
+            None,
+        );
+        assert_eq!(svg_verif.eval_items_passed, Some(1));
+        assert_eq!(svg_verif.eval_items_total, Some(1));
+        let rescored_svg = rescore_modality_verification(
+            &mod_suite,
+            ModelModality::TextToGraphicVector,
+            &svg_verif,
+        )
+        .expect("rescore modality");
+        assert_eq!(rescored_svg.eval_items_passed, Some(1));
     }
 }

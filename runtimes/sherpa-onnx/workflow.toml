@@ -1,0 +1,3 @@
+id = "sherpa-onnx"
+stages = ["fetch", "build", "install", "configure", "execute", "measure"]
+binary = "sherpa-onnx-offline-tts"

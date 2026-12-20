@@ -179,6 +179,7 @@ pub fn parse_benchmarks_markdown(
                             3,
                         ),
                     },
+                    modality_pipeline: None,
                 };
                 let verification = cap.map(|c| {
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -202,6 +203,7 @@ pub fn parse_benchmarks_markdown(
                     model_id: model.id.clone(),
                     display_name: model.display_name.clone(),
                     wave: model.wave,
+                    modality: Some(model.modality),
                     family: model.family.clone(),
                     architecture: model.architecture.clone(),
                     quantization: model.quantization.clone(),
@@ -226,6 +228,7 @@ pub fn parse_benchmarks_markdown(
                     model_id: model.id.clone(),
                     display_name: model.display_name.clone(),
                     wave: model.wave,
+                    modality: Some(model.modality),
                     family: model.family.clone(),
                     architecture: model.architecture.clone(),
                     quantization: model.quantization.clone(),
@@ -243,6 +246,7 @@ pub fn parse_benchmarks_markdown(
                     model_id: model.id.clone(),
                     display_name: model.display_name.clone(),
                     wave: model.wave,
+                    modality: Some(model.modality),
                     family: model.family.clone(),
                     architecture: model.architecture.clone(),
                     quantization: model.quantization.clone(),
@@ -273,6 +277,7 @@ pub fn parse_benchmarks_markdown(
         },
         runtimes: historical_runtimes,
         models: catalog.models.clone(),
+        modality_eval_suite: Vec::new(),
         eval_suite: Vec::new(),
         results,
     })

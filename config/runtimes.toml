@@ -12,6 +12,21 @@ license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
 category = "rust-rvv-ime"
 compiler_toolchain = "rustc + RVV 1.0"
 compile_flags = ["RUSTFLAGS=-C target-feature=+v", "cargo build --release -p jero-engine --bin jero-diag"]
+supported_modalities = [
+  "causal_lm",
+  "encoder",
+  "token_classification",
+  "numerical_tensor",
+  "graph_scientific",
+  "audio_understanding",
+  "text_to_speech",
+  "text_to_audio",
+  "text_to_graphic_raster",
+  "text_to_graphic_vector",
+  "text_to_video",
+  "geometry_3d",
+  "spatial_vision",
+]
 
 [[runtimes.profiles]]
 id = "x100-rvv"
@@ -70,6 +85,7 @@ license = "MIT"
 category = "cpp-rvv"
 compiler_toolchain = "gcc-17 / rva23"
 compile_flags = ["-DGGML_RVV=ON", "-DBUILD_SHARED_LIBS=OFF", "-DGGML_BACKEND_DL=OFF", "-DGGML_NATIVE=OFF"]
+supported_modalities = ["causal_lm", "encoder", "spatial_vision"]
 
 [[runtimes.profiles]]
 id = "x100-rvv"
@@ -93,6 +109,7 @@ license = "MIT"
 category = "cpp-ime2"
 compiler_toolchain = "gcc-17 + spine-runtime"
 compile_flags = ["-DGGML_SPACEMIT=ON", "-DGGML_RVV=ON", "-DBUILD_SHARED_LIBS=OFF"]
+supported_modalities = ["causal_lm", "encoder", "spatial_vision"]
 
 [[runtimes.companion_repos]]
 name = "spine-runtime"
@@ -121,6 +138,7 @@ license = "MIT"
 category = "go-llama"
 compiler_toolchain = "go + gcc-17 / rva23"
 compile_flags = ["-DCMAKE_BUILD_TYPE=Release", "-DGGML_RVV=ON"]
+supported_modalities = ["causal_lm", "encoder", "spatial_vision"]
 
 [[runtimes.profiles]]
 id = "x100-rvv"
@@ -144,6 +162,7 @@ license = "MIT"
 category = "go-ime2"
 compiler_toolchain = "spacemit-bianbu4-pool"
 compile_flags = ["CPU_RISCV64_SPACEMIT", "IME2"]
+supported_modalities = ["causal_lm", "encoder", "spatial_vision"]
 
 [[runtimes.profiles]]
 id = "hmp-ime2"
@@ -167,6 +186,16 @@ license = "Apache-2.0"
 category = "rust-candle"
 compiler_toolchain = "rustc + RVV 1.0"
 compile_flags = ["RUSTFLAGS=-C target-feature=+v", "cargo build --release --bin candle-k3-bench"]
+supported_modalities = [
+  "causal_lm",
+  "encoder",
+  "token_classification",
+  "audio_understanding",
+  "text_to_speech",
+  "text_to_audio",
+  "text_to_graphic_raster",
+  "spatial_vision",
+]
 
 [[runtimes.profiles]]
 id = "x100-rust"
@@ -190,6 +219,7 @@ license = "MIT"
 category = "cpp-rvv"
 compiler_toolchain = "clang-24 / rva23"
 compile_flags = ["-DCMAKE_C_FLAGS=-march=rva23u64", "-DCMAKE_CXX_FLAGS=-march=rva23u64", "-DBUILD_SHARED_LIBS=OFF", "-DGGML_NATIVE=OFF", "-DGGML_OPENMP=OFF"]
+supported_modalities = ["causal_lm"]
 
 [[runtimes.profiles]]
 id = "x100-rvv"
@@ -214,6 +244,7 @@ category = "cpp-ternary"
 compiler_toolchain = "clang-24 / rva23"
 compile_flags = ["-DBITNET_ARM_TL1=OFF", "-DBITNET_X86_TL2=OFF", "-DGGML_RVV=ON", "-DLLAMA_BUILD_TOOLS=ON", "-DLLAMA_BUILD_UI=OFF", "-DBUILD_SHARED_LIBS=OFF", "-DROW_BLOCK_SIZE=4", "-DCOL_BLOCK_SIZE=128", "-DPARALLEL_SIZE=4"]
 supported_quantizations = ["i2_s", "TQ1_0", "TQ2_0", "TL1", "TL2"]
+supported_modalities = ["causal_lm"]
 
 [[runtimes.profiles]]
 id = "x100-rvv"
@@ -224,3 +255,75 @@ threads = 8
 vlen_bits = 256
 ime_matrix = false
 runtime_flags = ["-t", "8", "-c", "2048"]
+
+[[runtimes]]
+id = "whisper-cpp"
+display_name = "whisper.cpp (RVV 1.0 Audio Baseline)"
+enabled = true
+source_kind = "git"
+repo_url = "https://github.com/ggml-org/whisper.cpp.git"
+branch = "master"
+workflow_dir = "runtimes/whisper-cpp"
+license = "MIT"
+category = "cpp-rvv-audio"
+compiler_toolchain = "gcc-17 / rva23"
+compile_flags = ["-DGGML_RVV=ON", "-DBUILD_SHARED_LIBS=OFF", "-DWHISPER_BUILD_EXAMPLES=ON"]
+supported_modalities = ["audio_understanding"]
+
+[[runtimes.profiles]]
+id = "x100-rvv"
+display_name = "Cluster 0 X100 (RVV 1.0, 8T)"
+cpu_cluster = "X100"
+cpu_affinity_mask = "0x00FF"
+threads = 8
+vlen_bits = 256
+ime_matrix = false
+runtime_flags = ["-t", "8"]
+
+[[runtimes]]
+id = "stable-diffusion-cpp"
+display_name = "stable-diffusion.cpp (RVV 1.0 Image/Video Baseline)"
+enabled = true
+source_kind = "git"
+repo_url = "https://github.com/leejet/stable-diffusion.cpp.git"
+branch = "master"
+workflow_dir = "runtimes/stable-diffusion-cpp"
+license = "MIT"
+category = "cpp-rvv-diffusion"
+compiler_toolchain = "gcc-17 / rva23"
+compile_flags = ["-DGGML_RVV=ON", "-DBUILD_SHARED_LIBS=OFF", "-DSD_BUILD_SHARED_LIBS=OFF"]
+supported_modalities = ["text_to_graphic_raster", "text_to_video"]
+
+[[runtimes.profiles]]
+id = "x100-rvv"
+display_name = "Cluster 0 X100 (RVV 1.0, 8T)"
+cpu_cluster = "X100"
+cpu_affinity_mask = "0x00FF"
+threads = 8
+vlen_bits = 256
+ime_matrix = false
+runtime_flags = ["-t", "8"]
+
+[[runtimes]]
+id = "sherpa-onnx"
+display_name = "sherpa-onnx (ONNX CPU Speech/Vision Baseline)"
+enabled = true
+source_kind = "git"
+repo_url = "https://github.com/k2-fsa/sherpa-onnx.git"
+branch = "master"
+workflow_dir = "runtimes/sherpa-onnx"
+license = "Apache-2.0"
+category = "cpp-onnx"
+compiler_toolchain = "gcc-17 / rva23"
+compile_flags = ["-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=OFF"]
+supported_modalities = ["text_to_speech", "audio_understanding", "spatial_vision", "token_classification"]
+
+[[runtimes.profiles]]
+id = "x100-rvv"
+display_name = "Cluster 0 X100 (ONNX CPU, 8T)"
+cpu_cluster = "X100"
+cpu_affinity_mask = "0x00FF"
+threads = 8
+vlen_bits = 256
+ime_matrix = false
+runtime_flags = ["--num-threads=8"]

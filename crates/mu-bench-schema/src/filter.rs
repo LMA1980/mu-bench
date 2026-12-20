@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::ModelModality;
 use crate::history::BatchIndex;
 use crate::provenance::{BatchReport, RuntimeBuildRecord, RuntimeModelResult};
 
@@ -31,6 +32,9 @@ pub struct FilterState {
     pub selected_runtimes: BTreeSet<String>,
     /// Optional wave filter (`1..=8`).
     pub wave: Option<u8>,
+    /// Optional modality filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modality: Option<ModelModality>,
     /// Execution status filter.
     pub status: StatusFilter,
     /// Case-insensitive model/arch/quant search query.
@@ -115,6 +119,7 @@ impl FilterState {
             baseline_batch_id,
             selected_runtimes,
             wave: None,
+            modality: None,
             status: StatusFilter::All,
             search_query: String::new(),
         }
@@ -166,6 +171,11 @@ impl FilterState {
                 }
                 if let Some(wave) = self.wave {
                     if res.wave != wave {
+                        return false;
+                    }
+                }
+                if let Some(modality) = self.modality {
+                    if res.resolved_modality(report) != modality {
                         return false;
                     }
                 }
