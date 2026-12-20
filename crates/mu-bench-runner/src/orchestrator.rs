@@ -11,14 +11,16 @@ use chrono::Utc;
 use mu_bench_schema::{
     BatchIndex, BatchLifecycleState, BatchProgressReport, BatchReport, BatchSummary,
     CellProgressStatus, EvalDatasetItem, EvalItemResponse, FilterState, HardwareTargetSummary,
-    ModalityEvalItem, ModelCatalog, ModelEntry, ProgressInit, ResultStatus, ReviewArtifactKind,
-    ReviewArtifactRef, RuntimeBuildRecord, RuntimeEntry, RuntimeModelResult, RuntimeProfileSpec,
-    RuntimeRegistry, SanitizerConfig, SourceProvenance, StageSplitMetrics, TechnicalConfig,
-    VerificationMetrics, WorkflowTiming, assert_zero_machine_leakage, export_results_csv,
-    parse_eval_suite_jsonl, parse_modality_eval_suite_jsonl, render_reproduce_commands,
-    rescore_modality_verification, rescore_verification, sanitize_json_value, sanitize_text,
-    score_verification, validate_artifact_rel_path, validate_glb_or_ply_bytes,
-    validate_png_or_webp_bytes, validate_svg_security_and_xml, validate_wav_signal_bytes,
+    ModalityEvalItem, ModelCatalog, ModelEntry, ModelModality, ProgressInit, ResultStatus,
+    ReviewArtifactKind, ReviewArtifactRef, RuntimeBuildRecord, RuntimeEntry, RuntimeModelResult,
+    RuntimeProfileSpec, RuntimeRegistry, SanitizerConfig, SourceProvenance, StageSplitMetrics,
+    TechnicalConfig, VerificationMetrics, WorkflowTiming, assert_zero_machine_leakage,
+    export_results_csv, parse_cad_dfm_eval_suite_jsonl, parse_eval_suite_jsonl,
+    parse_modality_eval_suite_jsonl, parse_qoe_eval_suite_jsonl,
+    parse_specialized_eval_suite_jsonl, render_reproduce_commands, rescore_modality_verification,
+    rescore_verification, sanitize_json_value, sanitize_text, score_verification,
+    validate_artifact_rel_path, validate_glb_or_ply_bytes, validate_png_or_webp_bytes,
+    validate_svg_security_and_xml, validate_wav_signal_bytes,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -95,17 +97,7 @@ pub fn validate_config(config_dir: &Path) -> Result<(RuntimeRegistry, ModelCatal
     parse_eval_suite_jsonl(&eval_raw)
         .with_context(|| format!("invalid eval suite {}", eval_path.display()))?;
 
-    let modality_eval_path = config_dir.join("modality_eval_suite.jsonl");
-    if modality_eval_path.is_file() {
-        let mod_raw = fs::read_to_string(&modality_eval_path)
-            .with_context(|| format!("failed reading {}", modality_eval_path.display()))?;
-        parse_modality_eval_suite_jsonl(&mod_raw).with_context(|| {
-            format!(
-                "invalid modality eval suite {}",
-                modality_eval_path.display()
-            )
-        })?;
-    }
+    let _ = load_all_modality_eval_suites(config_dir)?;
 
     for rt in registry.enabled_runtimes() {
         let wf_dir = repo_root.join(&rt.workflow_dir);
@@ -1292,19 +1284,7 @@ pub fn rescore_existing_batch(
         .with_context(|| format!("failed reading eval suite {}", eval_path.display()))?;
     let eval_suite = parse_eval_suite_jsonl(&eval_raw)
         .with_context(|| format!("invalid eval suite {}", eval_path.display()))?;
-    let modality_eval_path = config_dir.join("modality_eval_suite.jsonl");
-    let modality_eval_suite: Vec<ModalityEvalItem> = if modality_eval_path.is_file() {
-        let mod_raw = fs::read_to_string(&modality_eval_path)
-            .with_context(|| format!("failed reading {}", modality_eval_path.display()))?;
-        parse_modality_eval_suite_jsonl(&mod_raw).with_context(|| {
-            format!(
-                "invalid modality eval suite {}",
-                modality_eval_path.display()
-            )
-        })?
-    } else {
-        Vec::new()
-    };
+    let modality_eval_suite = load_all_modality_eval_suites(config_dir)?;
 
     let batch_dir = work_dir.join("batches").join(batch_id);
     let mut report = load_existing_batch_report(&batch_dir)
@@ -1858,6 +1838,7 @@ fn harvest_review_artifacts(
             caption: Some(safe_name),
             boxes: Vec::new(),
             preview_points_3d,
+            ..ReviewArtifactRef::default()
         });
     }
     out
@@ -1881,6 +1862,149 @@ fn hardware_summary() -> HardwareTargetSummary {
         memlock_ceiling_gib: 28,
         kernel_release,
         cluster_topology: "8x X100 (VLEN=256) + 8x A100 (VLEN=1024, XSMTVDotII)".to_string(),
+    }
+}
+
+/// Compute a bounded per-cell execution timeout (seconds) scaled by wave, model weight size,
+/// workload modality, and hardware profile (`a100-ime` / `both-phase-split`).
+///
+/// Prevents Wave 6–8 `12B–40B` dense/MoE models and `a100-ime` decode cells from hitting a flat
+/// `1200s` cutoff while keeping smaller models tightly bounded.
+#[must_use]
+pub fn compute_exec_timeout_secs(model: &ModelEntry, profile: &RuntimeProfileSpec) -> u64 {
+    const MAX_CELL_TIMEOUT_SECS: u64 = 7200;
+
+    let mut base: u64 = if model.wave >= 7 || model.size_gib >= 12.0 {
+        3600
+    } else if model.wave == 6 || model.size_gib >= 6.0 {
+        2400
+    } else {
+        1200
+    };
+
+    base = match model.modality {
+        ModelModality::TextToGraphicRaster => base.max(2400),
+        ModelModality::TextToVideo => base.max(5400),
+        _ => base,
+    };
+
+    let prof_lower = profile.id.to_ascii_lowercase();
+    let scaled =
+        if prof_lower.contains("a100") || (profile.ime_matrix && !prof_lower.contains("split")) {
+            // Scale up by 1.5x for in-order A100-IME decode cells.
+            base.saturating_mul(3) / 2
+        } else if prof_lower.contains("split") && (model.wave >= 7 || model.size_gib >= 12.0) {
+            // Scale up by 1.25x for large hybrid HMP split-phase cells.
+            base.saturating_mul(5) / 4
+        } else {
+            base
+        };
+
+    scaled.min(MAX_CELL_TIMEOUT_SECS)
+}
+
+/// Compute a bounded per-cell accuracy-eval timeout (seconds) scaled by wave, weight size,
+/// and `a100-ime` profile.
+#[must_use]
+pub fn compute_eval_timeout_secs(model: &ModelEntry, profile: &RuntimeProfileSpec) -> u64 {
+    const MAX_EVAL_TIMEOUT_SECS: u64 = 2400;
+
+    let base: u64 = if model.wave >= 7 || model.size_gib >= 12.0 {
+        1200
+    } else if model.wave == 6 || model.size_gib >= 6.0 {
+        900
+    } else {
+        600
+    };
+    let prof_lower = profile.id.to_ascii_lowercase();
+    let scaled = if prof_lower.contains("a100") {
+        base.saturating_mul(3) / 2
+    } else {
+        base
+    };
+    scaled.min(MAX_EVAL_TIMEOUT_SECS)
+}
+
+fn load_all_modality_eval_suites(config_dir: &Path) -> Result<Vec<ModalityEvalItem>> {
+    type SuiteParser = fn(&str) -> Result<Vec<ModalityEvalItem>, mu_bench_schema::SchemaError>;
+    let mut combined = Vec::new();
+    for (filename, parser, label) in [
+        (
+            "modality_eval_suite.jsonl",
+            parse_modality_eval_suite_jsonl as SuiteParser,
+            "modality",
+        ),
+        (
+            "qoe_eval_suite.jsonl",
+            parse_qoe_eval_suite_jsonl as SuiteParser,
+            "QoE",
+        ),
+        (
+            "cad_dfm_eval_suite.jsonl",
+            parse_cad_dfm_eval_suite_jsonl as SuiteParser,
+            "CAD/DFM",
+        ),
+        (
+            "specialized_eval_suite.jsonl",
+            parse_specialized_eval_suite_jsonl as SuiteParser,
+            "specialized",
+        ),
+    ] {
+        let path = config_dir.join(filename);
+        if path.is_file() {
+            let raw = fs::read_to_string(&path)
+                .with_context(|| format!("failed reading {}", path.display()))?;
+            let items = parser(&raw)
+                .with_context(|| format!("invalid {label} eval suite {}", path.display()))?;
+            combined.extend(items);
+        }
+    }
+    Ok(combined)
+}
+
+fn attach_eval_and_timeout_envs(
+    cmd: &mut Command,
+    eval_dataset: Option<&Path>,
+    profile: Option<&RuntimeProfileSpec>,
+    model: Option<&ModelEntry>,
+) {
+    if let Some(ds) = eval_dataset {
+        if ds.is_file() {
+            cmd.env("MU_BENCH_EVAL_DATASET", ds);
+        }
+        if let Some(parent) = ds.parent() {
+            for (file, env_key) in [
+                (
+                    "modality_eval_suite.jsonl",
+                    "MU_BENCH_MODALITY_EVAL_DATASET",
+                ),
+                ("qoe_eval_suite.jsonl", "MU_BENCH_QOE_EVAL_DATASET"),
+                ("cad_dfm_eval_suite.jsonl", "MU_BENCH_CAD_DFM_EVAL_DATASET"),
+                (
+                    "specialized_eval_suite.jsonl",
+                    "MU_BENCH_SPECIALIZED_EVAL_DATASET",
+                ),
+            ] {
+                let extra = parent.join(file);
+                if extra.is_file() {
+                    cmd.env(env_key, extra);
+                }
+            }
+        }
+    }
+    if let (Some(p), Some(m)) = (profile, model) {
+        if std::env::var_os("MU_BENCH_EXEC_TIMEOUT_SECS").is_none() {
+            cmd.env(
+                "MU_BENCH_EXEC_TIMEOUT_SECS",
+                compute_exec_timeout_secs(m, p).to_string(),
+            );
+        }
+        if std::env::var_os("MU_BENCH_EVAL_TIMEOUT_SECS").is_none() {
+            cmd.env(
+                "MU_BENCH_EVAL_TIMEOUT_SECS",
+                compute_eval_timeout_secs(m, p).to_string(),
+            );
+        }
     }
 }
 
@@ -1930,16 +2054,7 @@ fn run_workflow_step(
     if let Some(pin) = ai_pin_bin {
         cmd.env("MU_BENCH_AI_PIN", pin);
     }
-    if let Some(ds) = eval_dataset {
-        if ds.is_file() {
-            cmd.env("MU_BENCH_EVAL_DATASET", ds);
-        }
-        if let Some(mod_ds) = ds.parent().map(|p| p.join("modality_eval_suite.jsonl")) {
-            if mod_ds.is_file() {
-                cmd.env("MU_BENCH_MODALITY_EVAL_DATASET", mod_ds);
-            }
-        }
-    }
+    attach_eval_and_timeout_envs(&mut cmd, eval_dataset, profile, model);
     if let Some(p) = profile {
         cmd.env("MU_BENCH_PROFILE_ID", &p.id)
             .env("MU_BENCH_CLUSTER", &p.cpu_cluster)
@@ -3349,6 +3464,154 @@ esac
         let v = rescored.results[0].verification.as_ref().unwrap();
         assert_eq!(v.eval_items_passed, Some(0));
         assert!(!v.items[0].passed);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn timeout_scaling_covers_wave_size_modality_and_a100_ime() {
+        use mu_bench_schema::ModelModality;
+        let mk_model = |id: &str, wave: u8, size_gib: f64, modality: ModelModality| ModelEntry {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            wave,
+            family: "Test".to_string(),
+            architecture: "qwen2".to_string(),
+            quantization: "Q4_K_M".to_string(),
+            format: "GGUF".to_string(),
+            size_gib,
+            active_params_b: size_gib,
+            checkpoint_filename: format!("{id}.gguf"),
+            upstream_hf_repo: String::new(),
+            ollama_tag: None,
+            source_license: "MIT".to_string(),
+            modality,
+            default_n_ctx: 2048,
+            prompt_tokens: vec![128],
+            gen_tokens: 64,
+            structural_unsupported_reason: None,
+            structural_unsupported_except_runtimes: Vec::new(),
+            workload: None,
+        };
+        let mk_profile = |id: &str, ime_matrix: bool| RuntimeProfileSpec {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            cpu_cluster: if ime_matrix { "A100" } else { "X100" }.to_string(),
+            cpu_affinity_mask: if ime_matrix { "0xFF00" } else { "0x00FF" }.to_string(),
+            threads: 8,
+            vlen_bits: if ime_matrix { 1024 } else { 256 },
+            ime_matrix,
+            runtime_flags: Vec::new(),
+        };
+
+        let x100 = mk_profile("x100-rvv", false);
+        let a100 = mk_profile("a100-ime", true);
+        let split = mk_profile("both-phase-split", true);
+
+        let small = mk_model("qwen3:0.6b", 1, 0.5, ModelModality::CausalLm);
+        assert_eq!(super::compute_exec_timeout_secs(&small, &x100), 1200);
+        assert_eq!(super::compute_exec_timeout_secs(&small, &a100), 1800);
+        assert_eq!(super::compute_eval_timeout_secs(&small, &x100), 600);
+        assert_eq!(super::compute_eval_timeout_secs(&small, &a100), 900);
+
+        let w6_14b = mk_model("qwen2.5-coder:14b", 6, 8.8, ModelModality::CausalLm);
+        assert_eq!(super::compute_exec_timeout_secs(&w6_14b, &x100), 2400);
+        assert_eq!(super::compute_exec_timeout_secs(&w6_14b, &a100), 3600);
+        assert_eq!(super::compute_eval_timeout_secs(&w6_14b, &a100), 1350);
+
+        let w8_32b = mk_model("qwen2.5-coder:32b", 8, 19.5, ModelModality::CausalLm);
+        assert_eq!(super::compute_exec_timeout_secs(&w8_32b, &x100), 3600);
+        assert_eq!(super::compute_exec_timeout_secs(&w8_32b, &split), 4500);
+        assert_eq!(super::compute_exec_timeout_secs(&w8_32b, &a100), 5400);
+        assert_eq!(super::compute_eval_timeout_secs(&w8_32b, &a100), 1800);
+
+        let video = mk_model("wan-1.3b", 8, 2.6, ModelModality::TextToVideo);
+        assert_eq!(super::compute_exec_timeout_secs(&video, &x100), 5400);
+        assert_eq!(super::compute_exec_timeout_secs(&video, &a100), 7200);
+    }
+
+    #[test]
+    fn rescore_existing_batch_handles_qoe_cad_dfm_and_specialized_suites() {
+        use mu_bench_schema::ModelModality;
+        use std::path::Path;
+        let repo_cfg = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("config");
+        let root =
+            std::env::temp_dir().join(format!("mu_bench_rescore_extended_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let work_dir = root.join("work");
+        let batch_dir = work_dir.join("batches/2026-12");
+        fs::create_dir_all(&batch_dir).unwrap();
+
+        let res = RuntimeModelResult {
+            model_id: "cad-gen".to_string(),
+            display_name: "CAD Gen".to_string(),
+            wave: 8,
+            modality: Some(ModelModality::Geometry3d),
+            family: "CAD".to_string(),
+            architecture: "openscad".to_string(),
+            quantization: "Q4_K_M".to_string(),
+            size_gib: 1.0,
+            runtime_id: "rt".to_string(),
+            profile_id: "x100-rvv".to_string(),
+            status: ResultStatus::Supported,
+            diagnostic: None,
+            stages: None,
+            verification: Some(VerificationMetrics {
+                repeats: 1,
+                deterministic: true,
+                items: vec![mu_bench_schema::EvalItemVerdict {
+                    id: "cad_rack_ear_wall_001".to_string(),
+                    output: "min wall measured".to_string(),
+                    passed: false,
+                    modality: Some(ModelModality::Geometry3d),
+                    metric_name: Some("min_wall_mm".to_string()),
+                    metric_value: Some(2.0),
+                    threshold: Some(3.0),
+                    artifacts: Vec::new(),
+                }],
+                ..VerificationMetrics::default()
+            }),
+            run_timing: WorkflowTiming::default(),
+        };
+        let report = BatchReport {
+            schema_version: "1.0.0".to_string(),
+            batch_id: "2026-12".to_string(),
+            generated_at_utc: "2026-12-20T00:00:00Z".to_string(),
+            hardware_target: HardwareTargetSummary::default(),
+            runtimes: Vec::new(),
+            models: Vec::new(),
+            eval_suite: Vec::new(),
+            modality_eval_suite: Vec::new(),
+            results: vec![res],
+        };
+        fs::write(
+            batch_dir.join("results.json"),
+            serde_json::to_string_pretty(&report).unwrap(),
+        )
+        .unwrap();
+
+        let rescored =
+            super::rescore_existing_batch("2026-12", &repo_cfg, &work_dir, false, false).unwrap();
+        let v = rescored.results[0].verification.as_ref().unwrap();
+        assert_eq!(v.eval_items_passed, Some(1));
+        assert!(v.items[0].passed);
+        assert!(
+            rescored
+                .modality_eval_suite
+                .iter()
+                .any(|i| i.id == "qoe_ux_fim_p95_ms_001")
+        );
+        assert!(
+            rescored
+                .modality_eval_suite
+                .iter()
+                .any(|i| i.id == "sci_conformal_coverage_001")
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

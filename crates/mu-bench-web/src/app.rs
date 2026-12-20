@@ -17,11 +17,12 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::view_model::{
     PortalTab, ProgressRowFilter, artifact_data_url, bar_pct, build_challenge_issue_url,
-    compute_batch_overview, compute_capability_matrix, compute_runtime_kpis, filter_comparison,
-    filter_progress_matrix, format_duration_ms, format_pillar_summary, format_pipeline_sub_stages,
-    format_primary_throughput, has_eval_outputs, progress_badge, project_3d_points_svg,
-    resolve_eval_review_rows, should_refresh_results, status_badge, summarize_active_execution,
-    transition_badge,
+    clamp_split_pct, collect_qoe_badges, compute_batch_overview, compute_capability_matrix,
+    compute_runtime_kpis, filter_comparison, filter_progress_matrix, format_dfm_badge,
+    format_duration_ms, format_pillar_summary, format_pipeline_sub_stages,
+    format_primary_throughput, format_stl_diff_summary, format_z_slice_label, has_eval_outputs,
+    progress_badge, project_3d_points_svg, resolve_eval_review_rows, should_refresh_results,
+    status_badge, summarize_active_execution, transition_badge,
 };
 
 type IntervalEntry = (i32, Closure<dyn FnMut()>);
@@ -409,8 +410,267 @@ fn render_3d_artifact(url: String, caption: String, points: &[[f32; 3]]) -> AnyV
     .into_any()
 }
 
+fn render_image_compare_artifact(
+    url_a: &str,
+    url_b: String,
+    art: &ReviewArtifactRef,
+    caption: String,
+) -> AnyView {
+    let label_a = art
+        .compare_label_a
+        .clone()
+        .unwrap_or_else(|| "Before".to_string());
+    let label_b = art
+        .compare_label_b
+        .clone()
+        .unwrap_or_else(|| "After".to_string());
+    let (split_pct, set_split_pct) = signal(50.0_f64);
+    let clip_style = move || {
+        let pct = clamp_split_pct(split_pct.get());
+        format!("clip-path: inset(0 {:.2}% 0 0);", 100.0 - pct)
+    };
+    let line_style = move || format!("left: {:.2}%;", clamp_split_pct(split_pct.get()));
+    view! {
+        <div class="compare-slider-stage">
+            <img class="review-image compare-img-base" loading="lazy" src=url_b.clone() alt=label_b.clone() />
+            <div class="compare-img-overlay" style=clip_style>
+                <img class="review-image" loading="lazy" src=url_a.to_string() alt=label_a.clone() />
+            </div>
+            <div class="compare-divider" style=line_style></div>
+            <span class="compare-tag compare-tag-a">{label_a}</span>
+            <span class="compare-tag compare-tag-b">{label_b}</span>
+        </div>
+        <div class="compare-slider-controls">
+            <input
+                type="range"
+                class="compare-slider-input"
+                min="0"
+                max="100"
+                step="1"
+                prop:value=move || format!("{:.0}", split_pct.get())
+                on:input=move |ev| {
+                    if let Ok(v) = event_target_value(&ev).parse::<f64>() {
+                        set_split_pct.set(clamp_split_pct(v));
+                    }
+                }
+                aria-label="Before and after comparison split"
+            />
+            <span class="cell-sub">{move || format!("{:.0}%", split_pct.get())}</span>
+        </div>
+        <div class="review-artifact-meta">
+            <span>{caption}</span>
+            <a class="dl-btn-inline" href=url_b target="_blank" rel="noopener">"Open After ↗"</a>
+        </div>
+    }
+    .into_any()
+}
+
+fn render_audio_compare_artifact(
+    url_a: &str,
+    url_b: String,
+    art: &ReviewArtifactRef,
+    caption: String,
+) -> AnyView {
+    let label_a = art
+        .compare_label_a
+        .clone()
+        .unwrap_or_else(|| "A: Raw".to_string());
+    let label_b = art
+        .compare_label_b
+        .clone()
+        .unwrap_or_else(|| "B: Enhanced".to_string());
+    let (active_b, set_active_b) = signal(false);
+    let ref_a = NodeRef::<leptos::html::Audio>::new();
+    let ref_b = NodeRef::<leptos::html::Audio>::new();
+
+    let switch_to = move |to_b: bool| {
+        if let (Some(el_a), Some(el_b)) = (ref_a.get(), ref_b.get()) {
+            let (src, dst) = if to_b { (&el_a, &el_b) } else { (&el_b, &el_a) };
+            let t = src.current_time();
+            let was_playing = !src.paused();
+            let _ = src.pause();
+            dst.set_current_time(t);
+            if was_playing {
+                let _ = dst.play();
+            }
+        }
+        set_active_b.set(to_b);
+    };
+
+    view! {
+        <div class="audio-ab-bar" role="group" aria-label="A/B audio comparison">
+            <button
+                type="button"
+                class=move || if active_b.get() { "modality-pill" } else { "modality-pill active" }
+                on:click=move |_| switch_to(false)
+            >
+                {label_a.clone()}
+            </button>
+            <button
+                type="button"
+                class=move || if active_b.get() { "modality-pill active" } else { "modality-pill" }
+                on:click=move |_| switch_to(true)
+            >
+                {label_b.clone()}
+            </button>
+        </div>
+        <div class=move || if active_b.get() { "audio-hidden" } else { "" }>
+            <audio node_ref=ref_a class="review-audio" controls preload="metadata" src=url_a.to_string()></audio>
+        </div>
+        <div class=move || if active_b.get() { "" } else { "audio-hidden" }>
+            <audio node_ref=ref_b class="review-audio" controls preload="metadata" src=url_b.clone()></audio>
+        </div>
+        <div class="review-artifact-meta">
+            <span>{caption}</span>
+            <a class="dl-btn-inline" href=url_b download>"Download B"</a>
+        </div>
+    }
+    .into_any()
+}
+
+fn render_cad_dfm_header(art: &ReviewArtifactRef) -> Option<AnyView> {
+    format_dfm_badge(art).map(|(lbl, cls, warn_txt)| {
+        view! {
+            <div class="cad-dfm-bar">
+                <span class=format!("status-pill {cls}")>{lbl}</span>
+                <span class="cell-sub">{warn_txt}</span>
+            </div>
+        }
+        .into_any()
+    })
+}
+
+fn render_cad_ortho_artifact(url: String, art: &ReviewArtifactRef, caption: String) -> AnyView {
+    let dfm_bar = render_cad_dfm_header(art);
+    let points = &art.preview_points_3d;
+    let views = [
+        ("Iso", "iso"),
+        ("Top", "top"),
+        ("Front", "front"),
+        ("Right", "right"),
+    ]
+    .into_iter()
+    .map(|(label, mode)| {
+        let projected = project_3d_points_svg(points, mode);
+        let circles = projected
+            .into_iter()
+            .map(|(cx, cy)| {
+                view! {
+                    <circle
+                        cx=format!("{cx:.1}")
+                        cy=format!("{cy:.1}")
+                        r="2.2"
+                        fill="#58a6ff"
+                        fill-opacity="0.88"
+                    />
+                }
+            })
+            .collect_view();
+        view! {
+            <figure class="review-3d-pane">
+                <svg class="review-3d-svg" viewBox="-110 -110 220 220">
+                    <rect x="-108" y="-108" width="216" height="216" rx="8" fill="#090d13" stroke="#30363d" stroke-width="1.5" />
+                    <line x1="-96" y1="0" x2="96" y2="0" stroke="#21262d" stroke-width="1" />
+                    <line x1="0" y1="-96" x2="0" y2="96" stroke="#21262d" stroke-width="1" />
+                    {circles}
+                </svg>
+                <figcaption>{label}</figcaption>
+            </figure>
+        }
+    })
+    .collect_view();
+    view! {
+        {dfm_bar}
+        <div class="cad-ortho-grid">{views}</div>
+        <div class="review-artifact-meta">
+            <span>{caption}</span>
+            <a class="dl-btn-inline" href=url download>"Download STL/GLB"</a>
+        </div>
+    }
+    .into_any()
+}
+
+fn render_cad_z_slice_artifact(url: String, art: &ReviewArtifactRef, caption: String) -> AnyView {
+    let dfm_bar = render_cad_dfm_header(art);
+    let heights: Vec<f32> = if art.z_slice_heights_mm.is_empty() {
+        vec![0.2, 2.0, 5.0]
+    } else {
+        art.z_slice_heights_mm.clone()
+    };
+    let (selected_idx, set_selected_idx) = signal(0_usize);
+    let heights_for_lbl = heights.clone();
+    let pills = heights
+        .into_iter()
+        .enumerate()
+        .map(|(idx, z_mm)| {
+            let lbl = format_z_slice_label(z_mm);
+            view! {
+                <button
+                    type="button"
+                    class=move || if selected_idx.get() == idx { "modality-pill active" } else { "modality-pill" }
+                    on:click=move |_| set_selected_idx.set(idx)
+                >
+                    {lbl}
+                </button>
+            }
+        })
+        .collect_view();
+    view! {
+        {dfm_bar}
+        <div class="z-slice-pills" role="group" aria-label="Z-height cross-section slices">{pills}</div>
+        <div class="review-image-stage">
+            <img class="review-image" loading="lazy" src=url.clone() alt=caption.clone() />
+            <div class="z-slice-badge">
+                {move || {
+                    heights_for_lbl
+                        .get(selected_idx.get())
+                        .copied()
+                        .map_or_else(|| "z=0.2mm".to_string(), format_z_slice_label)
+                }}
+            </div>
+        </div>
+        <div class="review-artifact-meta">
+            <span>{caption}</span>
+            <a class="dl-btn-inline" href=url target="_blank" rel="noopener">"Open Slice ↗"</a>
+        </div>
+    }
+    .into_any()
+}
+
+fn render_cad_stl_diff_artifact(
+    url_a: String,
+    url_b: Option<String>,
+    art: &ReviewArtifactRef,
+    caption: String,
+) -> AnyView {
+    let dfm_bar = render_cad_dfm_header(art);
+    let (added_txt, removed_txt) = format_stl_diff_summary(art);
+    view! {
+        {dfm_bar}
+        <div class="stl-diff-legend">
+            <span class="status-pill stl-diff-added">{format!("Added {added_txt}")}</span>
+            <span class="status-pill stl-diff-removed">{format!("Removed {removed_txt}")}</span>
+        </div>
+        <div class="review-image-stage">
+            <img class="review-image" loading="lazy" src=url_a.clone() alt=caption.clone() />
+        </div>
+        <div class="review-artifact-meta">
+            <span>{caption}</span>
+            <div class="repro-links">
+                <a class="dl-btn-inline" href=url_a download>"Rev A STL"</a>
+                {url_b.map(|ub| view! { <a class="dl-btn-inline" href=ub download>"Rev B STL"</a> })}
+            </div>
+        </div>
+    }
+    .into_any()
+}
+
 fn render_artifact_preview(batch_id: &str, art: &ReviewArtifactRef) -> Option<AnyView> {
     let url = artifact_data_url(batch_id, &art.rel_path)?;
+    let compare_url = art
+        .compare_rel_path
+        .as_deref()
+        .and_then(|p| artifact_data_url(batch_id, p));
     let caption = art.caption.clone().unwrap_or_else(|| art.rel_path.clone());
     let sha_short: String = art.sha256.chars().take(12).collect();
     let meta_line = format!(
@@ -436,6 +696,32 @@ fn render_artifact_preview(batch_id: &str, art: &ReviewArtifactRef) -> Option<An
         }
         .into_any(),
         ReviewArtifactKind::Image => render_image_artifact(url, caption, art.boxes.clone()),
+        ReviewArtifactKind::ImageComparePair => {
+            if let Some(url_b) = compare_url {
+                render_image_compare_artifact(&url, url_b, art, caption)
+            } else {
+                render_image_artifact(url, caption, art.boxes.clone())
+            }
+        }
+        ReviewArtifactKind::AudioComparePair => {
+            if let Some(url_b) = compare_url {
+                render_audio_compare_artifact(&url, url_b, art, caption)
+            } else {
+                view! {
+                    <audio class="review-audio" controls preload="metadata" src=url.clone()></audio>
+                    <div class="review-artifact-meta">
+                        <span>{caption}</span>
+                        <a class="dl-btn-inline" href=url download>"Download Audio"</a>
+                    </div>
+                }
+                .into_any()
+            }
+        }
+        ReviewArtifactKind::CadOrthoGrid => render_cad_ortho_artifact(url, art, caption),
+        ReviewArtifactKind::CadZSlice => render_cad_z_slice_artifact(url, art, caption),
+        ReviewArtifactKind::CadStlDiff => {
+            render_cad_stl_diff_artifact(url, compare_url, art, caption)
+        }
         ReviewArtifactKind::Svg => {
             let rel_path_disp = art.rel_path.clone();
             let sha_full = art.sha256.clone();
@@ -922,6 +1208,26 @@ fn render_accuracy_tab(
     .into_any()
 }
 
+fn render_qoe_badges_cell(
+    report: &BatchReport,
+    filter: &FilterState,
+    modality: ModelModality,
+) -> AnyView {
+    let qoe_badges = collect_qoe_badges(report, filter, modality);
+    if qoe_badges.is_empty() {
+        view! { <span class="cell-sub">"—"</span> }.into_any()
+    } else {
+        let pills = qoe_badges
+            .into_iter()
+            .map(|b| {
+                let cls = if b.passed { "ok" } else { "err" };
+                view! { <span class=format!("status-pill {cls}")>{b.label}</span> }
+            })
+            .collect_view();
+        view! { <div class="qoe-pill-row">{pills}</div> }.into_any()
+    }
+}
+
 fn render_capabilities_tab(report: &BatchReport, filter: &FilterState) -> AnyView {
     let matrix = compute_capability_matrix(report, filter);
     if matrix.rows.is_empty() || matrix.columns.is_empty() {
@@ -982,6 +1288,7 @@ fn render_capabilities_tab(report: &BatchReport, filter: &FilterState) -> AnyVie
                     }
                 })
                 .collect_view();
+            let qoe_cell_view = render_qoe_badges_cell(report, filter, row.modality);
             view! {
                 <tr>
                     <td class="sticky-col">
@@ -991,6 +1298,7 @@ fn render_capabilities_tab(report: &BatchReport, filter: &FilterState) -> AnyVie
                         </div>
                     </td>
                     {cells}
+                    <td class="cap-cell">{qoe_cell_view}</td>
                 </tr>
             }
         })
@@ -1006,6 +1314,10 @@ fn render_capabilities_tab(report: &BatchReport, filter: &FilterState) -> AnyVie
                             <div class="cell-sub">"Catalog · Unit"</div>
                         </th>
                         {head_cols}
+                        <th class="matrix-col-head">
+                            <div>"QoE / DFM Gates"</div>
+                            <div class="cell-sub">"Pass / Total"</div>
+                        </th>
                     </tr>
                 </thead>
                 <tbody>{body_rows}</tbody>

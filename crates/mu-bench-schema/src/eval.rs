@@ -316,6 +316,53 @@ pub fn default_modality_eval_suite() -> Vec<ModalityEvalItem> {
         .unwrap_or_default()
 }
 
+/// Return the embedded perceptual `QoE` evaluation suite from `config/qoe_eval_suite.jsonl`.
+#[must_use]
+pub fn default_qoe_eval_suite() -> Vec<ModalityEvalItem> {
+    parse_qoe_eval_suite_jsonl(include_str!("../../../config/qoe_eval_suite.jsonl"))
+        .unwrap_or_default()
+}
+
+/// Parse and validate the perceptual `QoE` JSONL suite (`config/qoe_eval_suite.jsonl`).
+///
+/// # Errors
+/// Returns [`SchemaError`] if JSONL parsing fails, duplicate IDs exist, or invariants fail.
+pub fn parse_qoe_eval_suite_jsonl(jsonl: &str) -> Result<Vec<ModalityEvalItem>, SchemaError> {
+    parse_modality_eval_suite_jsonl(jsonl)
+}
+
+/// Return the embedded parametric CAD / DFM evaluation suite from `config/cad_dfm_eval_suite.jsonl`.
+#[must_use]
+pub fn default_cad_dfm_eval_suite() -> Vec<ModalityEvalItem> {
+    parse_cad_dfm_eval_suite_jsonl(include_str!("../../../config/cad_dfm_eval_suite.jsonl"))
+        .unwrap_or_default()
+}
+
+/// Parse and validate the parametric CAD / DFM JSONL suite (`config/cad_dfm_eval_suite.jsonl`).
+///
+/// # Errors
+/// Returns [`SchemaError`] if JSONL parsing fails, duplicate IDs exist, or invariants fail.
+pub fn parse_cad_dfm_eval_suite_jsonl(jsonl: &str) -> Result<Vec<ModalityEvalItem>, SchemaError> {
+    parse_modality_eval_suite_jsonl(jsonl)
+}
+
+/// Return the embedded specialized AI domain suite from `config/specialized_eval_suite.jsonl`.
+#[must_use]
+pub fn default_specialized_eval_suite() -> Vec<ModalityEvalItem> {
+    parse_specialized_eval_suite_jsonl(include_str!("../../../config/specialized_eval_suite.jsonl"))
+        .unwrap_or_default()
+}
+
+/// Parse and validate the specialized AI domain JSONL suite (`config/specialized_eval_suite.jsonl`).
+///
+/// # Errors
+/// Returns [`SchemaError`] if JSONL parsing fails, duplicate IDs exist, or invariants fail.
+pub fn parse_specialized_eval_suite_jsonl(
+    jsonl: &str,
+) -> Result<Vec<ModalityEvalItem>, SchemaError> {
+    parse_modality_eval_suite_jsonl(jsonl)
+}
+
 /// Parse and validate a JSONL multimodal evaluation suite.
 ///
 /// # Errors
