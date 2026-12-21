@@ -208,55 +208,6 @@ ime_matrix = false
 runtime_flags = ["--threads", "8", "--n-ctx", "2048"]
 
 [[runtimes]]
-id = "ik-llama-cpp"
-display_name = "ik_llama.cpp (Quantized CPU Kernels)"
-enabled = true
-source_kind = "git"
-repo_url = "https://github.com/ikawrakow/ik_llama.cpp.git"
-branch = "main"
-workflow_dir = "runtimes/ik-llama-cpp"
-license = "MIT"
-category = "cpp-rvv"
-compiler_toolchain = "clang-24 / rva23"
-compile_flags = ["-DCMAKE_C_FLAGS=-march=rva23u64", "-DCMAKE_CXX_FLAGS=-march=rva23u64", "-DBUILD_SHARED_LIBS=OFF", "-DGGML_NATIVE=OFF", "-DGGML_OPENMP=OFF"]
-supported_modalities = ["causal_lm"]
-
-[[runtimes.profiles]]
-id = "x100-rvv"
-display_name = "Cluster 0 X100 (RVV 1.0, 8T)"
-cpu_cluster = "X100"
-cpu_affinity_mask = "0x00FF"
-threads = 8
-vlen_bits = 256
-ime_matrix = false
-runtime_flags = ["-t", "8", "-c", "2048"]
-
-[[runtimes]]
-id = "bitnet-cpp"
-display_name = "microsoft/BitNet (BitNet.cpp 1.58-bit)"
-enabled = true
-source_kind = "git"
-repo_url = "https://github.com/microsoft/BitNet.git"
-branch = "main"
-workflow_dir = "runtimes/bitnet-cpp"
-license = "MIT"
-category = "cpp-ternary"
-compiler_toolchain = "clang-24 / rva23"
-compile_flags = ["-DBITNET_ARM_TL1=OFF", "-DBITNET_X86_TL2=OFF", "-DGGML_RVV=ON", "-DLLAMA_BUILD_TOOLS=ON", "-DLLAMA_BUILD_UI=OFF", "-DBUILD_SHARED_LIBS=OFF", "-DROW_BLOCK_SIZE=4", "-DCOL_BLOCK_SIZE=128", "-DPARALLEL_SIZE=4"]
-supported_quantizations = ["i2_s", "TQ1_0", "TQ2_0", "TL1", "TL2"]
-supported_modalities = ["causal_lm"]
-
-[[runtimes.profiles]]
-id = "x100-rvv"
-display_name = "Cluster 0 X100 (Ternary TL/RVV, 8T)"
-cpu_cluster = "X100"
-cpu_affinity_mask = "0x00FF"
-threads = 8
-vlen_bits = 256
-ime_matrix = false
-runtime_flags = ["-t", "8", "-c", "2048"]
-
-[[runtimes]]
 id = "whisper-cpp"
 display_name = "whisper.cpp (RVV 1.0 Audio Baseline)"
 enabled = true

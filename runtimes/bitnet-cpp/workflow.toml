@@ -1,3 +1,0 @@
-id = "bitnet-cpp"
-stages = ["fetch", "build", "install", "configure", "execute", "measure"]
-binary = "llama-bench"
