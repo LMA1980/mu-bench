@@ -1277,6 +1277,7 @@ pub fn rescore_existing_batch(
     config_dir: &Path,
     work_dir: &Path,
     backfill_runtime_runs: bool,
+    prune_unregistered_runtimes: bool,
     publish_s3: bool,
 ) -> Result<BatchReport> {
     let eval_path = config_dir.join("eval_suite.jsonl");
@@ -1289,6 +1290,24 @@ pub fn rescore_existing_batch(
     let batch_dir = work_dir.join("batches").join(batch_id);
     let mut report = load_existing_batch_report(&batch_dir)
         .with_context(|| format!("no existing batch report found in {}", batch_dir.display()))?;
+    if prune_unregistered_runtimes {
+        let (registry, _) = validate_config(config_dir)?;
+        let allowed_profiles: BTreeSet<(String, String)> = registry
+            .enabled_runtimes()
+            .into_iter()
+            .flat_map(|rt| {
+                rt.profiles
+                    .iter()
+                    .map(move |prof| (rt.id.clone(), prof.id.clone()))
+            })
+            .collect();
+        report.runtimes.retain(|rt| {
+            allowed_profiles.contains(&(rt.runtime_id.clone(), rt.profile_id.clone()))
+        });
+        report.results.retain(|res| {
+            allowed_profiles.contains(&(res.runtime_id.clone(), res.profile_id.clone()))
+        });
+    }
     let model_modalities: HashMap<String, mu_bench_schema::ModelModality> = report
         .models
         .iter()
@@ -3259,7 +3278,8 @@ esac
         fs::write(cfg_dir.join("eval_suite.jsonl"), updated_suite).unwrap();
 
         let rescored =
-            super::rescore_existing_batch("2026-12", &cfg_dir, &work_dir, true, false).unwrap();
+            super::rescore_existing_batch("2026-12", &cfg_dir, &work_dir, true, false, false)
+                .unwrap();
         let rescored_m2 = rescored
             .results
             .iter()
@@ -3460,7 +3480,8 @@ esac
         .unwrap();
 
         let rescored =
-            super::rescore_existing_batch("2026-12", &cfg_dir, &work_dir, false, false).unwrap();
+            super::rescore_existing_batch("2026-12", &cfg_dir, &work_dir, false, false, false)
+                .unwrap();
         let v = rescored.results[0].verification.as_ref().unwrap();
         assert_eq!(v.eval_items_passed, Some(0));
         assert!(!v.items[0].passed);
@@ -3596,7 +3617,8 @@ esac
         .unwrap();
 
         let rescored =
-            super::rescore_existing_batch("2026-12", &repo_cfg, &work_dir, false, false).unwrap();
+            super::rescore_existing_batch("2026-12", &repo_cfg, &work_dir, false, false, false)
+                .unwrap();
         let v = rescored.results[0].verification.as_ref().unwrap();
         assert_eq!(v.eval_items_passed, Some(1));
         assert!(v.items[0].passed);
@@ -3612,6 +3634,100 @@ esac
                 .iter()
                 .any(|i| i.id == "sci_conformal_coverage_001")
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rescore_batch_prunes_unregistered_runtimes_and_cells() {
+        let root = std::env::temp_dir().join(format!(
+            "mu_bench_prune_unregistered_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let work_dir = root.join("work");
+        let batch_dir = work_dir.join("batches").join("2026-12");
+        fs::create_dir_all(&batch_dir).unwrap();
+
+        let repo_cfg = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("config");
+
+        let make_cell = |runtime_id: &str, profile_id: &str| RuntimeModelResult {
+            model_id: "qwen3:0.6b".to_string(),
+            display_name: "Qwen3 0.6B".to_string(),
+            wave: 1,
+            modality: Some(mu_bench_schema::ModelModality::CausalLm),
+            family: "Qwen".to_string(),
+            architecture: "qwen3".to_string(),
+            quantization: "Q4_K_M".to_string(),
+            size_gib: 0.5,
+            runtime_id: runtime_id.to_string(),
+            profile_id: profile_id.to_string(),
+            status: ResultStatus::Supported,
+            diagnostic: None,
+            stages: None,
+            verification: None,
+            run_timing: WorkflowTiming::default(),
+        };
+
+        let report = BatchReport {
+            schema_version: "1.0.0".to_string(),
+            batch_id: "2026-12".to_string(),
+            generated_at_utc: "2026-12-20T00:00:00Z".to_string(),
+            hardware_target: HardwareTargetSummary::default(),
+            runtimes: vec![
+                sample_runtime_record("llama-cpp-upstream", "x100-rvv"),
+                sample_runtime_record("ik-llama-cpp", "x100-rvv"),
+                sample_runtime_record("bitnet-cpp", "x100-rvv"),
+            ],
+            models: Vec::new(),
+            eval_suite: Vec::new(),
+            modality_eval_suite: Vec::new(),
+            results: vec![
+                make_cell("llama-cpp-upstream", "x100-rvv"),
+                make_cell("ik-llama-cpp", "x100-rvv"),
+                make_cell("bitnet-cpp", "x100-rvv"),
+            ],
+        };
+        fs::write(
+            batch_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&report).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            batch_dir.join("results.json"),
+            serde_json::to_string_pretty(&report).unwrap(),
+        )
+        .unwrap();
+
+        let rescored =
+            super::rescore_existing_batch("2026-12", &repo_cfg, &work_dir, false, true, false)
+                .unwrap();
+        assert_eq!(rescored.runtimes.len(), 1);
+        assert_eq!(rescored.runtimes[0].runtime_id, "llama-cpp-upstream");
+        assert_eq!(rescored.results.len(), 1);
+        assert_eq!(rescored.results[0].runtime_id, "llama-cpp-upstream");
+
+        let manifest_raw = fs::read_to_string(batch_dir.join("manifest.json")).unwrap();
+        assert!(!manifest_raw.contains("ik-llama-cpp"));
+        assert!(!manifest_raw.contains("bitnet-cpp"));
+        let results_raw = fs::read_to_string(batch_dir.join("results.json")).unwrap();
+        assert!(!results_raw.contains("ik-llama-cpp"));
+        assert!(!results_raw.contains("bitnet-cpp"));
+        let index: mu_bench_schema::BatchIndex = serde_json::from_str(
+            &fs::read_to_string(work_dir.join("batches").join("index.json")).unwrap(),
+        )
+        .unwrap();
+        let entry = index
+            .batches
+            .iter()
+            .find(|b| b.batch_id == "2026-12")
+            .expect("2026-12 in index.json");
+        assert_eq!(entry.runtimes_count, 1);
 
         let _ = fs::remove_dir_all(&root);
     }

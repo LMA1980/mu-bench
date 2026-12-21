@@ -124,6 +124,8 @@ enum Commands {
         #[arg(long)]
         backfill_runtime_runs: bool,
         #[arg(long)]
+        prune_unregistered_runtimes: bool,
+        #[arg(long)]
         publish_s3: bool,
     },
 }
@@ -131,16 +133,7 @@ enum Commands {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Commands::ValidateConfig { config_dir } => {
-            let (reg, cat) = orchestrator::validate_config(&config_dir)?;
-            println!(
-                "Validated {} runtimes ({} enabled) and {} models.",
-                reg.runtimes.len(),
-                reg.enabled_runtimes().len(),
-                cat.models.len()
-            );
-            Ok(())
-        }
+        Commands::ValidateConfig { config_dir } => run_validate_config(&config_dir),
         Commands::Run {
             config_dir,
             work_dir,
@@ -219,15 +212,28 @@ fn main() -> Result<()> {
             config_dir,
             work_dir,
             backfill_runtime_runs,
+            prune_unregistered_runtimes,
             publish_s3,
         } => run_rescore_batch(
             &batch_id,
             &config_dir,
             &work_dir,
             backfill_runtime_runs,
+            prune_unregistered_runtimes,
             publish_s3,
         ),
     }
+}
+
+fn run_validate_config(config_dir: &std::path::Path) -> Result<()> {
+    let (reg, cat) = orchestrator::validate_config(config_dir)?;
+    println!(
+        "Validated {} runtimes ({} enabled) and {} models.",
+        reg.runtimes.len(),
+        reg.enabled_runtimes().len(),
+        cat.models.len()
+    );
+    Ok(())
 }
 
 fn run_rescore_batch(
@@ -235,6 +241,7 @@ fn run_rescore_batch(
     config_dir: &std::path::Path,
     work_dir: &std::path::Path,
     backfill_runtime_runs: bool,
+    prune_unregistered_runtimes: bool,
     publish_s3: bool,
 ) -> Result<()> {
     let report = orchestrator::rescore_existing_batch(
@@ -242,6 +249,7 @@ fn run_rescore_batch(
         config_dir,
         work_dir,
         backfill_runtime_runs,
+        prune_unregistered_runtimes,
         publish_s3,
     )?;
     println!(
@@ -359,7 +367,12 @@ mod tests {
             .unwrap()
             .join("config");
         let (reg, cat) = orchestrator::validate_config(&config_dir).expect("validate configs");
-        assert_eq!(reg.runtimes.len(), 11);
+        assert_eq!(reg.runtimes.len(), 9);
+        assert!(
+            !reg.runtimes
+                .iter()
+                .any(|r| r.id == "ik-llama-cpp" || r.id == "bitnet-cpp")
+        );
         assert_eq!(cat.models.len(), 101);
     }
 

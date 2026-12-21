@@ -437,13 +437,13 @@ mod tests {
     #[test]
     fn runtime_quantization_allow_list_and_output_sanitizer_behave_cleanly() {
         let mut rt = RuntimeEntry {
-            id: "bitnet-cpp".to_string(),
-            display_name: "BitNet".to_string(),
+            id: "ternary-rvv-fixture".to_string(),
+            display_name: "Ternary RVV Fixture".to_string(),
             enabled: true,
             source_kind: SourceKind::Git,
-            repo_url: "https://example.org/bitnet.git".to_string(),
+            repo_url: "https://example.org/ternary-rvv.git".to_string(),
             branch: "main".to_string(),
-            workflow_dir: "runtimes/bitnet-cpp".to_string(),
+            workflow_dir: "runtimes/ternary-rvv-fixture".to_string(),
             license: "MIT".to_string(),
             category: "cpp-ternary".to_string(),
             compiler_toolchain: "clang".to_string(),
