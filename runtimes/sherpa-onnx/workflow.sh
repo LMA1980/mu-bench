@@ -45,16 +45,47 @@ case "${CMD}" in
       CMD_PREFIX=("${MU_BENCH_SHERPA_WRAPPER}" "${BIN}")
     fi
     mkdir -p "${OUT_DIR}/artifacts"
+    MODEL_DIR="$(dirname "${MODEL_FILE}")"
+    MODEL_STEM="${MODEL_FILE%.*}"
+    EXTRA_ARGS=()
+    TOKENS_FILE=""
+    for cand in "${MU_BENCH_VITS_TOKENS:-}" "${MODEL_DIR}/tokens.txt" "${MODEL_STEM}.tokens.txt"; do
+      if [[ -n "${cand}" && -f "${cand}" ]]; then
+        TOKENS_FILE="${cand}"
+        break
+      fi
+    done
+    if [[ -n "${TOKENS_FILE}" ]]; then
+      EXTRA_ARGS+=("--vits-tokens=${TOKENS_FILE}")
+    fi
+    DATA_DIR=""
+    for cand in "${MU_BENCH_VITS_DATA_DIR:-}" "${MODEL_DIR}/espeak-ng-data"; do
+      if [[ -n "${cand}" && -d "${cand}" ]]; then
+        DATA_DIR="${cand}"
+        break
+      fi
+    done
+    if [[ -n "${DATA_DIR}" ]]; then
+      EXTRA_ARGS+=("--vits-data-dir=${DATA_DIR}")
+    fi
+    PROMPT_TEXT="${MU_BENCH_PROMPT:-Deterministic speech synthesis benchmark on RISC-V vector cores.}"
+    START_NS="$(python3 -c 'import time; print(time.monotonic_ns())')"
     set +e
     mu_run_pinned_with_rss "${OUT_DIR}/time_v.log" "${CMD_PREFIX[@]}" \
       --num-threads="${MU_BENCH_THREADS:-8}" \
-      --output-filename="${OUT_DIR}/artifacts/speech.wav" > "${OUT_DIR}/sherpa_stdout.log" 2> "${OUT_DIR}/sherpa_stderr.log"
+      --vits-model="${MODEL_FILE}" \
+      ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
+      --output-filename="${OUT_DIR}/artifacts/sample.wav" \
+      "${PROMPT_TEXT}" > "${OUT_DIR}/sherpa_stdout.log" 2> "${OUT_DIR}/sherpa_stderr.log"
     RC=$?
     set -e
-    python3 - "${RC}" "${OUT_DIR}" <<'PY'
-import json, pathlib, re, sys
+    END_NS="$(python3 -c 'import time; print(time.monotonic_ns())')"
+    python3 - "${RC}" "${OUT_DIR}" "${START_NS}" "${END_NS}" <<'PY'
+import json, pathlib, re, sys, wave
 rc = int(sys.argv[1])
 out_dir = pathlib.Path(sys.argv[2])
+start_ns = int(sys.argv[3])
+end_ns = int(sys.argv[4])
 time_p = out_dir / "time_v.log"
 err_p = out_dir / "sherpa_stderr.log"
 rss_mib = 0.0
@@ -62,8 +93,26 @@ if time_p.is_file():
     m = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", time_p.read_text(encoding="utf-8", errors="replace"))
     if m:
         rss_mib = int(m.group(1)) / 1024.0
+wall_ms = max(0.0, (end_ns - start_ns) / 1_000_000.0)
+audio_s = 0.0
+sample_wav = out_dir / "artifacts" / "sample.wav"
+if sample_wav.is_file():
+    try:
+        with wave.open(str(sample_wav), "rb") as wf:
+            rate = wf.getframerate()
+            if rate > 0:
+                audio_s = wf.getnframes() / float(rate)
+    except Exception:
+        audio_s = 0.0
+tput = (audio_s / (wall_ms / 1000.0)) if audio_s > 0.0 and wall_ms > 0.0 else 0.0
 err = err_p.read_text(encoding="utf-8", errors="replace").strip()[-320:] if err_p.is_file() else ""
-out_doc = {"exit_code": rc, "peak_rss_mib": rss_mib, "stderr": err}
+out_doc = {
+    "exit_code": rc,
+    "peak_rss_mib": rss_mib,
+    "decode_ms": wall_ms,
+    "primary_throughput": tput,
+    "stderr": err,
+}
 (out_dir / "raw_exec.json").write_text(json.dumps(out_doc, indent=2), encoding="utf-8")
 PY
     ;;

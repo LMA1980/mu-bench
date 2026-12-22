@@ -631,4 +631,252 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    fn run_wf_cmd(
+        wf: &Path,
+        stage: &str,
+        root: &Path,
+        out: &Path,
+        model: Option<&Path>,
+        extra: &[(&str, &str)],
+    ) {
+        let mut cmd = std::process::Command::new("bash");
+        cmd.arg(wf)
+            .arg(stage)
+            .env("MU_BENCH_SRC_DIR", root.join("src"))
+            .env("MU_BENCH_BUILD_DIR", root.join("build"))
+            .env("MU_BENCH_STAGE_DIR", root.join("stage"))
+            .env("MU_BENCH_OUT_DIR", out)
+            .env("MU_BENCH_AI_PIN", "");
+        if let Some(m) = model {
+            cmd.env("MU_BENCH_MODEL_PATH", m);
+        }
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+        assert!(cmd.status().expect("run workflow stage").success());
+    }
+
+    fn write_exec_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, body).unwrap();
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).unwrap();
+    }
+
+    fn setup_mock_jero_media(tmp: &Path, args_log: &Path) {
+        for d in ["stage/bin", "out", "src", "build"] {
+            std::fs::create_dir_all(tmp.join(d)).unwrap();
+        }
+        write_exec_script(
+            &tmp.join("stage/bin/jero-diag"),
+            &format!(
+                r##"#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "{}"
+DUMP="" EXPORT="" KIND=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dump-media-parity) DUMP="$2"; shift 2 ;;
+    --export-media-dir) EXPORT="$2"; shift 2 ;;
+    --media-kind) KIND="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+mkdir -p "$EXPORT"
+[[ "$KIND" == "svg" ]] && printf '<svg width="16" height="16"><rect width="8" height="8" fill="#000"/></svg>' > "$EXPORT/sample.svg"
+printf '{{"media_kind":"%s","seed":42,"byte_len":64,"sha256":"deadbeef","element_count":16,"snr_db":120.0,"psnr_db":120.0,"all_finite":true}}\n' "$KIND" > "$DUMP"
+cat "$DUMP"
+"##,
+                args_log.display()
+            ),
+        );
+    }
+
+    #[test]
+    fn jero_engine_workflow_media_parity_dispatch_and_measure() {
+        use std::fs;
+
+        let wf =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtimes/jero-engine/workflow.sh");
+        let tmp =
+            std::env::temp_dir().join(format!("mu_bench_jero_media_parity_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let (out_dir, args_log) = (tmp.join("out"), tmp.join("diag_args.log"));
+        setup_mock_jero_media(&tmp, &args_log);
+
+        let missing = tmp.join("missing.gguf");
+        run_wf_cmd(
+            &wf,
+            "execute",
+            &tmp,
+            &out_dir,
+            Some(&missing),
+            &[
+                ("MU_BENCH_MODALITY", "text_to_graphic_vector"),
+                ("MU_BENCH_MODEL_ID", "omnivector-svg-1.5b"),
+                ("MU_BENCH_JERO_WRAPPER", "bash"),
+            ],
+        );
+        let skipped: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(out_dir.join("raw_exec.json")).unwrap())
+                .unwrap();
+        assert_eq!(skipped["status"], "skipped");
+
+        run_wf_cmd(
+            &wf,
+            "execute",
+            &tmp,
+            &out_dir,
+            Some(&missing),
+            &[
+                ("MU_BENCH_MODALITY", "text_to_graphic_vector"),
+                ("MU_BENCH_MODEL_ID", "omnivector-svg-1.5b"),
+                ("MU_BENCH_ALLOW_NATIVE_RECIPE_SYNTH", "1"),
+                ("MU_BENCH_JERO_WRAPPER", "bash"),
+            ],
+        );
+        let logged = fs::read_to_string(&args_log).unwrap();
+        assert!(
+            !logged.contains("--model ")
+                && logged.contains("--dump-media-parity")
+                && logged.contains("--media-kind svg")
+                && logged.contains("--export-media-dir"),
+            "{logged}"
+        );
+        let svg_text = fs::read_to_string(out_dir.join("artifacts/sample.svg")).unwrap();
+        assert!(mu_bench_schema::validate_svg_security_and_xml(&svg_text).is_ok());
+
+        run_wf_cmd(
+            &wf,
+            "measure",
+            &tmp,
+            &out_dir,
+            None,
+            &[("MU_BENCH_SIZE_GIB", "1.05")],
+        );
+        let sm: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(out_dir.join("stage_metrics.json")).unwrap())
+                .unwrap();
+        assert_eq!(sm["status"], "supported");
+        assert_eq!(
+            sm["stages"]["modality_pipeline"]["primary_unit"],
+            "items_per_sec"
+        );
+        assert_eq!(sm["verification"]["greedy_token_digest"], "deadbeef");
+        assert_eq!(
+            sm["verification"]["items"][0]["modality"],
+            "text_to_graphic_vector"
+        );
+
+        let staged = tmp.join("staged.safetensors");
+        fs::write(&staged, b"ST").unwrap();
+        let _ = fs::remove_file(&args_log);
+        run_wf_cmd(
+            &wf,
+            "execute",
+            &tmp,
+            &out_dir,
+            Some(&staged),
+            &[
+                ("MU_BENCH_MODALITY", "geometry_3d"),
+                ("MU_BENCH_MODEL_ID", "triposr-base"),
+                ("MU_BENCH_JERO_WRAPPER", "bash"),
+            ],
+        );
+        let logged2 = fs::read_to_string(&args_log).unwrap();
+        assert!(
+            logged2.contains("--model ") && logged2.contains("--media-kind glb"),
+            "{logged2}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn peer_multimodal_workflows_pass_required_cli_flags() {
+        use std::fs;
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let tmp =
+            std::env::temp_dir().join(format!("mu_bench_peer_wf_flags_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        for d in ["stage/bin", "src", "build", "models/espeak-ng-data"] {
+            fs::create_dir_all(tmp.join(d)).unwrap();
+        }
+        let (whisper_log, sd_log, sherpa_log) = (
+            tmp.join("whisper.log"),
+            tmp.join("sd.log"),
+            tmp.join("sherpa.log"),
+        );
+        for (bin, log) in [
+            ("whisper-cli", &whisper_log),
+            ("sd", &sd_log),
+            ("sherpa-onnx-offline-tts", &sherpa_log),
+        ] {
+            write_exec_script(
+                &tmp.join("stage/bin").join(bin),
+                &format!("#!/usr/bin/env bash\necho \"$*\" > \"{}\"\n", log.display()),
+            );
+        }
+        let (whisper_model, sd_model, sherpa_model) = (
+            tmp.join("models/whisper.bin"),
+            tmp.join("models/sd.gguf"),
+            tmp.join("models/vits.onnx"),
+        );
+        fs::write(&whisper_model, b"W").unwrap();
+        fs::write(&sd_model, b"S").unwrap();
+        fs::write(&sherpa_model, b"O").unwrap();
+        fs::write(tmp.join("models/tokens.txt"), b"a 0\n").unwrap();
+
+        let whisper_out = tmp.join("out_whisper");
+        run_wf_cmd(
+            &repo_root.join("runtimes/whisper-cpp/workflow.sh"),
+            "execute",
+            &tmp,
+            &whisper_out,
+            Some(&whisper_model),
+            &[("MU_BENCH_WHISPER_WRAPPER", "bash")],
+        );
+        let wav_bytes = fs::read(whisper_out.join("input_16k.wav")).unwrap();
+        assert!(mu_bench_schema::validate_wav_signal_bytes(&wav_bytes).is_ok());
+        let whisper_args = fs::read_to_string(&whisper_log).unwrap();
+        assert!(
+            whisper_args.contains("-f ") && whisper_args.contains("input_16k.wav"),
+            "{whisper_args}"
+        );
+
+        run_wf_cmd(
+            &repo_root.join("runtimes/stable-diffusion-cpp/workflow.sh"),
+            "execute",
+            &tmp,
+            &tmp.join("out_sd"),
+            Some(&sd_model),
+            &[("MU_BENCH_SD_WRAPPER", "bash")],
+        );
+        let sd_args = fs::read_to_string(&sd_log).unwrap();
+        assert!(
+            sd_args.contains("-p Orthographic technical diagram")
+                && sd_args.contains("--steps 4 -W 256 -H 256 -s 42 -o "),
+            "{sd_args}"
+        );
+
+        run_wf_cmd(
+            &repo_root.join("runtimes/sherpa-onnx/workflow.sh"),
+            "execute",
+            &tmp,
+            &tmp.join("out_sherpa"),
+            Some(&sherpa_model),
+            &[("MU_BENCH_SHERPA_WRAPPER", "bash")],
+        );
+        let sherpa_args = fs::read_to_string(&sherpa_log).unwrap();
+        assert!(
+            sherpa_args.contains("--vits-model=")
+                && sherpa_args.contains("--vits-tokens=")
+                && sherpa_args.contains("--vits-data-dir=")
+                && sherpa_args.contains("sample.wav"),
+            "{sherpa_args}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
