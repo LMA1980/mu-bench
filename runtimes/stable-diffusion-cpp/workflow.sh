@@ -47,22 +47,35 @@ case "${CMD}" in
       CMD_PREFIX=("${MU_BENCH_SD_WRAPPER}" "${BIN}")
     fi
     mkdir -p "${OUT_DIR}/artifacts"
+    PROMPT="${MU_BENCH_PROMPT:-Orthographic technical diagram of a RISC-V vector processor}"
+    STEPS="${MU_BENCH_DIFFUSION_STEPS:-4}"
+    WIDTH="${MU_BENCH_IMAGE_WIDTH:-256}"
+    HEIGHT="${MU_BENCH_IMAGE_HEIGHT:-256}"
     export MU_BENCH_EXEC_TIMEOUT_SECS="${MU_BENCH_DIFFUSION_EXEC_TIMEOUT_SECS:-2400}"
     if [[ "${MU_BENCH_MODALITY:-}" == "text_to_video" ]]; then
       export MU_BENCH_EXEC_TIMEOUT_SECS="${MU_BENCH_VIDEO_EXEC_TIMEOUT_SECS:-5400}"
     fi
+    START_NS="$(python3 -c 'import time; print(time.monotonic_ns())')"
     set +e
     mu_run_pinned_with_rss "${OUT_DIR}/time_v.log" "${CMD_PREFIX[@]}" \
       -m "${MODEL_FILE}" \
       -t "${MU_BENCH_THREADS:-8}" \
+      -p "${PROMPT}" \
+      --steps "${STEPS}" \
+      -W "${WIDTH}" \
+      -H "${HEIGHT}" \
       -s 42 \
       -o "${OUT_DIR}/artifacts/sample.png" > "${OUT_DIR}/sd_stdout.log" 2> "${OUT_DIR}/sd_stderr.log"
     RC=$?
     set -e
-    python3 - "${RC}" "${OUT_DIR}" <<'PY'
+    END_NS="$(python3 -c 'import time; print(time.monotonic_ns())')"
+    python3 - "${RC}" "${OUT_DIR}" "${START_NS}" "${END_NS}" "${STEPS}" <<'PY'
 import json, pathlib, re, sys
 rc = int(sys.argv[1])
 out_dir = pathlib.Path(sys.argv[2])
+start_ns = int(sys.argv[3])
+end_ns = int(sys.argv[4])
+steps = max(1, int(sys.argv[5]))
 time_p = out_dir / "time_v.log"
 err_p = out_dir / "sd_stderr.log"
 rss_mib = 0.0
@@ -70,8 +83,16 @@ if time_p.is_file():
     m = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", time_p.read_text(encoding="utf-8", errors="replace"))
     if m:
         rss_mib = int(m.group(1)) / 1024.0
+wall_ms = max(0.0, (end_ns - start_ns) / 1_000_000.0)
+tput = (steps / (wall_ms / 1000.0)) if wall_ms > 0.0 else 0.0
 err = err_p.read_text(encoding="utf-8", errors="replace").strip()[-320:] if err_p.is_file() else ""
-out_doc = {"exit_code": rc, "peak_rss_mib": rss_mib, "stderr": err}
+out_doc = {
+    "exit_code": rc,
+    "peak_rss_mib": rss_mib,
+    "denoise_ms": wall_ms,
+    "primary_throughput": tput,
+    "stderr": err,
+}
 (out_dir / "raw_exec.json").write_text(json.dumps(out_doc, indent=2), encoding="utf-8")
 PY
     ;;

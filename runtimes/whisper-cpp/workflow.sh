@@ -47,17 +47,49 @@ case "${CMD}" in
       CMD_PREFIX=("${MU_BENCH_WHISPER_WRAPPER}" "${BIN}")
     fi
     mkdir -p "${OUT_DIR}/artifacts"
+    INPUT_WAV="${MU_BENCH_AUDIO_SAMPLE:-}"
+    if [[ -z "${INPUT_WAV}" || ! -f "${INPUT_WAV}" ]]; then
+      INPUT_WAV="${OUT_DIR}/input_16k.wav"
+      python3 - "${INPUT_WAV}" <<'PY'
+import math, pathlib, struct, sys, wave
+
+out_path = pathlib.Path(sys.argv[1])
+sample_rate = 16000
+duration_s = 1.0
+n_samples = int(sample_rate * duration_s)
+with wave.open(str(out_path), "wb") as wf:
+    wf.setnchannels(1)
+    wf.setsampwidth(2)
+    wf.setframerate(sample_rate)
+    frames = bytearray()
+    for i in range(n_samples):
+        t = i / sample_rate
+        env = math.sin(math.pi * i / max(1, n_samples - 1))
+        val = 0.25 * env * (
+            math.sin(2.0 * math.pi * 440.0 * t)
+            + 0.5 * math.sin(2.0 * math.pi * 880.0 * t)
+        )
+        frames.extend(struct.pack("<h", int(max(-1.0, min(1.0, val)) * 32767.0)))
+    wf.writeframes(bytes(frames))
+PY
+    fi
+    START_NS="$(python3 -c 'import time; print(time.monotonic_ns())')"
     set +e
     mu_run_pinned_with_rss "${OUT_DIR}/time_v.log" "${CMD_PREFIX[@]}" \
       -m "${MODEL_FILE}" \
+      -f "${INPUT_WAV}" \
       -t "${MU_BENCH_THREADS:-8}" \
       --output-json -of "${OUT_DIR}/artifacts/transcript" > "${OUT_DIR}/whisper_stdout.log" 2> "${OUT_DIR}/whisper_stderr.log"
     RC=$?
     set -e
-    python3 - "${RC}" "${OUT_DIR}" <<'PY'
-import json, pathlib, re, sys
+    END_NS="$(python3 -c 'import time; print(time.monotonic_ns())')"
+    python3 - "${RC}" "${OUT_DIR}" "${START_NS}" "${END_NS}" "${INPUT_WAV}" <<'PY'
+import json, pathlib, re, sys, wave
 rc = int(sys.argv[1])
 out_dir = pathlib.Path(sys.argv[2])
+start_ns = int(sys.argv[3])
+end_ns = int(sys.argv[4])
+input_wav = pathlib.Path(sys.argv[5])
 time_p = out_dir / "time_v.log"
 err_p = out_dir / "whisper_stderr.log"
 rss_mib = 0.0
@@ -65,8 +97,27 @@ if time_p.is_file():
     m = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", time_p.read_text(encoding="utf-8", errors="replace"))
     if m:
         rss_mib = int(m.group(1)) / 1024.0
+wall_ms = max(0.0, (end_ns - start_ns) / 1_000_000.0)
+audio_s = 0.0
+if input_wav.is_file():
+    try:
+        with wave.open(str(input_wav), "rb") as wf:
+            rate = wf.getframerate()
+            if rate > 0:
+                audio_s = wf.getnframes() / float(rate)
+    except Exception:
+        audio_s = 0.0
+rtf = (audio_s / (wall_ms / 1000.0)) if audio_s > 0.0 and wall_ms > 0.0 else 0.0
 err = err_p.read_text(encoding="utf-8", errors="replace").strip()[-320:] if err_p.is_file() else ""
-out_doc = {"exit_code": rc, "peak_rss_mib": rss_mib, "stderr": err}
+out_doc = {
+    "exit_code": rc,
+    "peak_rss_mib": rss_mib,
+    "decode_ms": wall_ms,
+    "audio_duration_s": audio_s,
+    "rtf": rtf,
+    "input_wav": str(input_wav),
+    "stderr": err,
+}
 (out_dir / "raw_exec.json").write_text(json.dumps(out_doc, indent=2), encoding="utf-8")
 PY
     ;;

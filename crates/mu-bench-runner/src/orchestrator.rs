@@ -1542,7 +1542,7 @@ fn ensure_running_batch_in_index(
         results_path: format!("batches/{batch_id}/results.json"),
         csv_path: format!("batches/{batch_id}/results.csv"),
     });
-    index.batches.sort_by(|a, b| b.batch_id.cmp(&a.batch_id));
+    sort_batch_summaries_newest_first(&mut index.batches);
     if let Some(newest) = index.batches.first() {
         index.latest_batch_id.clone_from(&newest.batch_id);
     }
@@ -1611,7 +1611,7 @@ fn update_batch_index(
             }
         }
     }
-    index.batches.sort_by(|a, b| b.batch_id.cmp(&a.batch_id));
+    sort_batch_summaries_newest_first(&mut index.batches);
     if let Some(newest) = index.batches.first() {
         index.latest_batch_id.clone_from(&newest.batch_id);
     }
@@ -1620,6 +1620,20 @@ fn update_batch_index(
     assert_zero_machine_leakage(&index_json, sanitizer)?;
     fs::write(&index_path, &index_json)?;
     Ok(index_json)
+}
+
+fn sort_batch_summaries_newest_first(batches: &mut [BatchSummary]) {
+    batches.sort_by(|a, b| {
+        let ta = chrono::DateTime::parse_from_rfc3339(&a.generated_at_utc).ok();
+        let tb = chrono::DateTime::parse_from_rfc3339(&b.generated_at_utc).ok();
+        let ord = match (ta, tb) {
+            (Some(da), Some(db)) => db.cmp(&da),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => b.generated_at_utc.cmp(&a.generated_at_utc),
+        };
+        ord.then_with(|| b.batch_id.cmp(&a.batch_id))
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3728,6 +3742,203 @@ esac
             .find(|b| b.batch_id == "2026-12")
             .expect("2026-12 in index.json");
         assert_eq!(entry.runtimes_count, 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_index_orders_by_generated_at_utc_descending_then_batch_id() {
+        let root = std::env::temp_dir().join(format!(
+            "mu_bench_index_order_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let batches_root = root.join("batches");
+        fs::create_dir_all(&batches_root).unwrap();
+        let sanitizer = mu_bench_schema::SanitizerConfig::default();
+
+        let seeded = mu_bench_schema::BatchIndex {
+            schema_version: "1.0.0".to_string(),
+            latest_batch_id: "2026-12a".to_string(),
+            batches: vec![mu_bench_schema::BatchSummary {
+                batch_id: "2026-12a".to_string(),
+                generated_at_utc: "2026-12-20T18:00:00Z".to_string(),
+                total_models: 79,
+                runtimes_count: 3,
+                supported_pairs: 100,
+                evaluated_pairs: 237,
+                mean_accuracy_pct: None,
+                manifest_path: "batches/2026-12a/manifest.json".to_string(),
+                results_path: "batches/2026-12a/results.json".to_string(),
+                csv_path: "batches/2026-12a/results.csv".to_string(),
+            }],
+        };
+        fs::write(
+            batches_root.join("index.json"),
+            serde_json::to_string_pretty(&seeded).unwrap(),
+        )
+        .unwrap();
+
+        let canonical_report = BatchReport {
+            schema_version: "1.0.0".to_string(),
+            batch_id: "2026-12".to_string(),
+            generated_at_utc: "2026-12-21T09:30:00Z".to_string(),
+            hardware_target: HardwareTargetSummary::default(),
+            runtimes: Vec::new(),
+            models: Vec::new(),
+            eval_suite: Vec::new(),
+            modality_eval_suite: Vec::new(),
+            results: Vec::new(),
+        };
+        super::update_batch_index(&batches_root, &canonical_report, &sanitizer, None).unwrap();
+
+        let index: mu_bench_schema::BatchIndex =
+            serde_json::from_str(&fs::read_to_string(batches_root.join("index.json")).unwrap())
+                .unwrap();
+        assert_eq!(index.latest_batch_id, "2026-12");
+        assert_eq!(index.batches[0].batch_id, "2026-12");
+        assert_eq!(index.batches[1].batch_id, "2026-12a");
+
+        // Verify RFC3339 offset handling, tiebreaker, and unparseable fallback.
+        let mut mixed = vec![
+            mu_bench_schema::BatchSummary {
+                batch_id: "2026-12-bad".to_string(),
+                generated_at_utc: "not-a-timestamp".to_string(),
+                ..seeded.batches[0].clone()
+            },
+            mu_bench_schema::BatchSummary {
+                batch_id: "2026-12-tie-a".to_string(),
+                generated_at_utc: "2026-12-21T00:00:00Z".to_string(),
+                ..seeded.batches[0].clone()
+            },
+            mu_bench_schema::BatchSummary {
+                batch_id: "2026-12-offset".to_string(),
+                // Equivalent to 2026-12-20T23:00:00Z (older than 2026-12-21T00:00:00Z)
+                generated_at_utc: "2026-12-21T01:00:00+02:00".to_string(),
+                ..seeded.batches[0].clone()
+            },
+            mu_bench_schema::BatchSummary {
+                batch_id: "2026-12-tie-b".to_string(),
+                generated_at_utc: "2026-12-21T00:00:00Z".to_string(),
+                ..seeded.batches[0].clone()
+            },
+            mu_bench_schema::BatchSummary {
+                batch_id: "2026-12-frac".to_string(),
+                generated_at_utc: "2026-12-21T00:00:00.500Z".to_string(),
+                ..seeded.batches[0].clone()
+            },
+        ];
+        super::sort_batch_summaries_newest_first(&mut mixed);
+        let ordered: Vec<&str> = mixed.iter().map(|b| b.batch_id.as_str()).collect();
+        assert_eq!(
+            ordered,
+            vec![
+                "2026-12-frac",
+                "2026-12-tie-b",
+                "2026-12-tie-a",
+                "2026-12-offset",
+                "2026-12-bad",
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rescore_existing_batch_updates_timestamp_and_promotes_latest_batch() {
+        let root = std::env::temp_dir().join(format!(
+            "mu_bench_rescore_promote_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let repo_cfg = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("config");
+        let work_dir = root.join("work");
+        let batches_root = work_dir.join("batches");
+        let batch_dir = batches_root.join("2026-12");
+        fs::create_dir_all(&batch_dir).unwrap();
+
+        let seeded = mu_bench_schema::BatchIndex {
+            schema_version: "1.0.0".to_string(),
+            latest_batch_id: "2026-12a".to_string(),
+            batches: vec![
+                mu_bench_schema::BatchSummary {
+                    batch_id: "2026-12a".to_string(),
+                    generated_at_utc: "2026-12-20T12:00:00Z".to_string(),
+                    total_models: 10,
+                    runtimes_count: 1,
+                    supported_pairs: 5,
+                    evaluated_pairs: 10,
+                    mean_accuracy_pct: None,
+                    manifest_path: "batches/2026-12a/manifest.json".to_string(),
+                    results_path: "batches/2026-12a/results.json".to_string(),
+                    csv_path: "batches/2026-12a/results.csv".to_string(),
+                },
+                mu_bench_schema::BatchSummary {
+                    batch_id: "2026-12".to_string(),
+                    generated_at_utc: "2026-12-19T12:00:00Z".to_string(),
+                    total_models: 10,
+                    runtimes_count: 1,
+                    supported_pairs: 8,
+                    evaluated_pairs: 10,
+                    mean_accuracy_pct: None,
+                    manifest_path: "batches/2026-12/manifest.json".to_string(),
+                    results_path: "batches/2026-12/results.json".to_string(),
+                    csv_path: "batches/2026-12/results.csv".to_string(),
+                },
+            ],
+        };
+        fs::write(
+            batches_root.join("index.json"),
+            serde_json::to_string_pretty(&seeded).unwrap(),
+        )
+        .unwrap();
+
+        let old_ts = "2026-12-19T12:00:00Z";
+        let report = BatchReport {
+            schema_version: "1.0.0".to_string(),
+            batch_id: "2026-12".to_string(),
+            generated_at_utc: old_ts.to_string(),
+            hardware_target: HardwareTargetSummary::default(),
+            runtimes: vec![sample_runtime_record("llama-cpp-upstream", "x100-rvv")],
+            models: Vec::new(),
+            eval_suite: Vec::new(),
+            modality_eval_suite: Vec::new(),
+            results: Vec::new(),
+        };
+        fs::write(
+            batch_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&report).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            batch_dir.join("results.json"),
+            serde_json::to_string_pretty(&report).unwrap(),
+        )
+        .unwrap();
+
+        let rescored =
+            super::rescore_existing_batch("2026-12", &repo_cfg, &work_dir, false, false, false)
+                .unwrap();
+        assert_ne!(rescored.generated_at_utc, old_ts);
+        let parsed_new = chrono::DateTime::parse_from_rfc3339(&rescored.generated_at_utc).unwrap();
+        let parsed_a = chrono::DateTime::parse_from_rfc3339("2026-12-20T12:00:00Z").unwrap();
+        assert!(parsed_new > parsed_a);
+
+        let index: mu_bench_schema::BatchIndex =
+            serde_json::from_str(&fs::read_to_string(batches_root.join("index.json")).unwrap())
+                .unwrap();
+        assert_eq!(index.latest_batch_id, "2026-12");
+        assert_eq!(index.batches[0].batch_id, "2026-12");
+        assert_eq!(index.batches[0].generated_at_utc, rescored.generated_at_utc);
+        assert_eq!(index.batches[1].batch_id, "2026-12a");
+
+        let manifest: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(batch_dir.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["generated_at_utc"], rescored.generated_at_utc);
 
         let _ = fs::remove_dir_all(&root);
     }

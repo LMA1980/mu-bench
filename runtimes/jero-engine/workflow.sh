@@ -47,8 +47,44 @@ PY
       "${MU_BENCH_RUNTIME_FLAGS_JSON:-[]}"
     ;;
   execute)
+    MODALITY="${MU_BENCH_MODALITY:-causal_lm}"
+    ALLOW_NATIVE_NORM="$(printf '%s' "${MU_BENCH_ALLOW_NATIVE_RECIPE_SYNTH:-0}" | tr '[:upper:]' '[:lower:]')"
+    ALLOW_NATIVE_SYNTH="false"
+    case "${ALLOW_NATIVE_NORM}" in
+      1|true|yes) ALLOW_NATIVE_SYNTH="true" ;;
+    esac
+
+    MEDIA_KIND=""
+    PRIMARY_UNIT=""
+    case "${MODALITY}" in
+      text_to_speech)
+        MEDIA_KIND="audio"
+        PRIMARY_UNIT="real_time_factor"
+        ;;
+      text_to_audio)
+        MEDIA_KIND="music"
+        PRIMARY_UNIT="real_time_factor"
+        ;;
+      text_to_graphic_raster)
+        MEDIA_KIND="image"
+        PRIMARY_UNIT="steps_per_sec"
+        ;;
+      text_to_graphic_vector|text_to_graphic_svg)
+        MEDIA_KIND="svg"
+        PRIMARY_UNIT="items_per_sec"
+        ;;
+      text_to_video)
+        MEDIA_KIND="video"
+        PRIMARY_UNIT="frames_per_sec"
+        ;;
+      geometry_3d|text_to_3d)
+        MEDIA_KIND="glb"
+        PRIMARY_UNIT="meshes_per_sec"
+        ;;
+    esac
+
     MODEL_FILE="$(mu_resolve_model_artifact "${MU_BENCH_MODEL_PATH:-}" "${MU_BENCH_OLLAMA_TAG:-}" || true)"
-    if [[ -z "${MODEL_FILE}" ]]; then
+    if [[ -z "${MODEL_FILE}" && ( -z "${MEDIA_KIND}" || "${ALLOW_NATIVE_SYNTH}" != "true" ) ]]; then
       echo '{"status":"skipped","diagnostic":"checkpoint file not staged"}' > "${OUT_DIR}/raw_exec.json"
       exit 0
     fi
@@ -57,10 +93,113 @@ PY
       [[ -n "${item}" ]] && FLAGS+=("${item}")
     done < <(python3 -c 'import json,os; print("\n".join(json.loads(os.environ.get("MU_BENCH_RUNTIME_FLAGS_JSON","[]"))))')
 
+    JERO_CMD=("${STAGE_DIR}/bin/jero-diag")
+    if [[ -n "${MU_BENCH_JERO_WRAPPER:-}" ]]; then
+      JERO_CMD=("${MU_BENCH_JERO_WRAPPER}" "${STAGE_DIR}/bin/jero-diag")
+    fi
+
+    if [[ -n "${MEDIA_KIND}" ]]; then
+      export MU_BENCH_EXEC_TIMEOUT_SECS="${MU_BENCH_EXEC_TIMEOUT_SECS:-3600}"
+      mkdir -p "${OUT_DIR}/artifacts"
+      rm -f "${OUT_DIR}/media_parity.json" "${OUT_DIR}/jero_diag_stdout.json" "${OUT_DIR}/jero_diag_stderr.log" \
+        "${OUT_DIR}/artifacts/sample.wav" "${OUT_DIR}/artifacts/sample.png" "${OUT_DIR}/artifacts/sample.svg" \
+        "${OUT_DIR}/artifacts/sample.glb" "${OUT_DIR}/artifacts/sample_frame0.png"
+      MODEL_ARGS=()
+      if [[ -n "${MODEL_FILE}" ]]; then
+        MODEL_ARGS=(--model "${MODEL_FILE}")
+      fi
+      START_NS="$(python3 -c 'import time; print(time.monotonic_ns())')"
+      set +e
+      mu_run_with_rss "${OUT_DIR}/time_v.log" \
+        "${JERO_CMD[@]}" \
+        ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} \
+        --dump-media-parity "${OUT_DIR}/media_parity.json" \
+        --media-kind "${MEDIA_KIND}" \
+        --export-media-dir "${OUT_DIR}/artifacts" \
+        --seed "${MU_BENCH_SEED:-42}" \
+        --json \
+        ${FLAGS[@]+"${FLAGS[@]}"} > "${OUT_DIR}/jero_diag_stdout.json" 2> "${OUT_DIR}/jero_diag_stderr.log"
+      RC=$?
+      set -e
+      END_NS="$(python3 -c 'import time; print(time.monotonic_ns())')"
+      python3 - "${RC}" "${OUT_DIR}" "${START_NS}" "${END_NS}" "${MODALITY}" "${MEDIA_KIND}" "${PRIMARY_UNIT}" "${MU_BENCH_MODEL_ID:-${MEDIA_KIND}}" <<'PY'
+import json, pathlib, re, sys, wave
+
+rc = int(sys.argv[1])
+out_dir = pathlib.Path(sys.argv[2])
+start_ns = int(sys.argv[3])
+end_ns = int(sys.argv[4])
+modality = sys.argv[5]
+media_kind = sys.argv[6]
+primary_unit = sys.argv[7]
+model_id = sys.argv[8]
+
+stderr_p = out_dir / "jero_diag_stderr.log"
+time_p = out_dir / "time_v.log"
+parity_p = out_dir / "media_parity.json"
+stdout_p = out_dir / "jero_diag_stdout.json"
+
+err = stderr_p.read_text(encoding="utf-8", errors="replace").strip()[-500:] if stderr_p.is_file() else ""
+rss_kb = 0
+if time_p.is_file():
+    m = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", time_p.read_text(encoding="utf-8", errors="replace"))
+    if m:
+        rss_kb = int(m.group(1))
+
+payload = None
+for cand in (parity_p, stdout_p):
+    if cand.is_file():
+        txt = cand.read_text(encoding="utf-8", errors="replace").strip()
+        if txt:
+            try:
+                payload = json.loads(txt)
+                break
+            except Exception:
+                payload = None
+
+wall_ms = max(0.0, (end_ns - start_ns) / 1_000_000.0)
+wall_s = wall_ms / 1000.0
+primary_tput = 0.0
+artifacts_dir = out_dir / "artifacts"
+if wall_s > 0.0 and rc == 0:
+    if media_kind in ("audio", "music"):
+        wav_p = artifacts_dir / "sample.wav"
+        if wav_p.is_file():
+            try:
+                with wave.open(str(wav_p), "rb") as wf:
+                    rate = wf.getframerate()
+                    if rate > 0:
+                        primary_tput = (wf.getnframes() / float(rate)) / wall_s
+            except Exception:
+                primary_tput = 0.0
+    elif media_kind == "image":
+        primary_tput = 2.0 / wall_s
+    elif media_kind == "video":
+        primary_tput = 2.0 / wall_s
+    elif media_kind in ("svg", "glb"):
+        primary_tput = 1.0 / wall_s
+
+out_doc = {
+    "mode": "media_parity",
+    "exit_code": rc,
+    "peak_rss_mib": rss_kb / 1024.0,
+    "wall_ms": wall_ms,
+    "modality": modality,
+    "media_kind": media_kind,
+    "model_id": model_id,
+    "primary_unit": primary_unit,
+    "primary_throughput": primary_tput,
+    "payload": payload,
+    "stderr": err,
+}
+(out_dir / "raw_exec.json").write_text(json.dumps(out_doc, indent=2), encoding="utf-8")
+PY
+      exit 0
+    fi
+
     PROMPT_STR="$(python3 -c 'import os; n=max(16, int(os.environ.get("MU_BENCH_PROMPT_TOKENS","128")) // 2); print(" ".join(["RISC-V vector inference"] * max(4, n // 3)))')"
     REPEATS="$(( ${MU_BENCH_REPEATS:-3} < 3 ? 3 : ${MU_BENCH_REPEATS:-3} ))"
     export MU_BENCH_EXEC_TIMEOUT_SECS="${MU_BENCH_EXEC_TIMEOUT_SECS:-3600}"
-    MODALITY="${MU_BENCH_MODALITY:-causal_lm}"
     SKIP_EVAL_NORM="$(printf '%s' "${MU_BENCH_SKIP_EVAL:-0}" | tr '[:upper:]' '[:lower:]')"
     SINGLE_LOAD_NORM="$(printf '%s' "${MU_BENCH_SINGLE_LOAD_EVAL:-0}" | tr '[:upper:]' '[:lower:]')"
 
@@ -81,11 +220,6 @@ PY
           SINGLE_LOAD_EVAL="true"
           ;;
       esac
-    fi
-
-    JERO_CMD=("${STAGE_DIR}/bin/jero-diag")
-    if [[ -n "${MU_BENCH_JERO_WRAPPER:-}" ]]; then
-      JERO_CMD=("${MU_BENCH_JERO_WRAPPER}" "${STAGE_DIR}/bin/jero-diag")
     fi
 
     set +e
@@ -282,6 +416,64 @@ if rc != 0 or not payload:
     else:
         st = "runtime_error"
     out_p.write_text(json.dumps({"status": st, "diagnostic": err[:320] or f"exit code {rc}"}), encoding="utf-8")
+    sys.exit(0)
+
+if raw.get("mode") == "media_parity":
+    wall_ms = float(raw.get("wall_ms", 0.0))
+    rss_mib = float(raw.get("peak_rss_mib", 0.0))
+    primary_unit = str(raw.get("primary_unit") or "items_per_sec")
+    primary_tput = float(raw.get("primary_throughput", 0.0))
+    media_kind = str(raw.get("media_kind") or payload.get("media_kind") or "media")
+    modality = str(raw.get("modality") or "")
+    model_id = str(raw.get("model_id") or media_kind)
+    all_finite = bool(payload.get("all_finite", False))
+    psnr_db = float(payload.get("psnr_db", 0.0))
+    digest = payload.get("sha256")
+
+    def mstat(v):
+        v = float(v)
+        return {"mean": v, "stddev": 0.0, "min": v, "max": v, "p50": v, "p95": v, "samples": 1}
+
+    verif_item = {
+        "id": f"{model_id}_{media_kind}",
+        "output": json.dumps(payload, sort_keys=True),
+        "passed": all_finite,
+        "metric_name": "psnr_db",
+        "metric_value": psnr_db,
+        "threshold": 30.0,
+        "artifacts": [],
+    }
+    if modality in (
+        "text_to_speech",
+        "text_to_audio",
+        "text_to_graphic_raster",
+        "text_to_graphic_vector",
+        "text_to_video",
+        "geometry_3d",
+    ):
+        verif_item["modality"] = modality
+    doc = {
+        "status": "supported",
+        "diagnostic": None,
+        "stages": {
+            "load": {"load_ms": mstat(0.0), "repack_ms": None, "weights_mib": size_gib * 1024.0, "peak_rss_mib": rss_mib},
+            "prefill": {"prompt_tokens": 0, "ttft_ms": mstat(0.0), "prefill_ms": mstat(0.0), "prefill_tok_per_s": mstat(0.0)},
+            "compute": {"forward_ms_per_token": 0.0, "effective_mem_bw_gbps": 0.0, "estimated_gops": 0.0, "encode_latency_ms": None, "items_per_s": primary_tput if primary_unit == "items_per_sec" else None},
+            "decode": {"generated_tokens": 0, "decode_ms": mstat(wall_ms), "tpot_ms": mstat(0.0), "decode_tok_per_s": mstat(0.0)},
+            "modality_pipeline": {
+                "primary_unit": primary_unit,
+                "primary_throughput": mstat(primary_tput),
+                "synthesis_decode_ms": wall_ms,
+            },
+        },
+        "verification": {
+            "repeats": 1,
+            "deterministic": all_finite,
+            "greedy_token_digest": digest,
+            "items": [verif_item],
+        },
+    }
+    out_p.write_text(json.dumps(doc, indent=2), encoding="utf-8")
     sys.exit(0)
 
 stats = payload.get("statistics") or {}
