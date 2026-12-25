@@ -1152,8 +1152,11 @@ fn build_executed_cell(
 
     match exec_res {
         Ok(()) => {
-            let measured: MeasuredOutput =
+            let mut measured: MeasuredOutput =
                 read_json_or_default(&model_out.join("stage_metrics.json"));
+            if let Some(ref mut stages) = measured.stages {
+                crate::nvme_telemetry::backfill_nvme_telemetry(model_out, exec_ms, stages);
+            }
             let mut verification = measured.verification;
             let batch_dir = ctx.opts.work_dir.join("batches").join(&ctx.opts.batch_id);
             let harvested = harvest_review_artifacts(

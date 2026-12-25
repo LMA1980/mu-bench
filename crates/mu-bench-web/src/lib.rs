@@ -73,6 +73,7 @@ mod tests {
                     repack_ms: None,
                     weights_mib: 512.0,
                     peak_rss_mib: 900.0,
+                    ..Default::default()
                 },
                 prefill: PrefillStageMetrics {
                     prompt_tokens: 128,

@@ -111,6 +111,18 @@ pub struct LoadStageMetrics {
     pub weights_mib: f64,
     /// Peak resident set size (`VmHWM` / RSS) in MiB.
     pub peak_rss_mib: f64,
+    /// Active weight residency mode (`locked_ram`, `adaptive_zerocopy_nvme`, `force_zerocopy_nvme`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residency_mode: Option<String>,
+    /// Major page faults requiring backing storage I/O during load/run (`majflt`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub major_page_faults: Option<u64>,
+    /// Minor page faults satisfied from memory without storage I/O (`minflt`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minor_page_faults: Option<u64>,
+    /// Measured `NVMe` backing-store read throughput in MiB/s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nvme_read_mib_per_s: Option<f64>,
 }
 
 /// Prompt prefill / KV-ingestion metrics.

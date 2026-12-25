@@ -152,6 +152,7 @@ pub fn parse_benchmarks_markdown(
                         repack_ms: None,
                         weights_mib: model.size_gib * 1024.0,
                         peak_rss_mib: rss_mib,
+                        ..Default::default()
                     },
                     prefill: PrefillStageMetrics {
                         prompt_tokens: 128,
