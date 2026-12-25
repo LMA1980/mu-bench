@@ -195,6 +195,14 @@ pub fn sync_batch_progress(
     force_finished: bool,
     include_full_catalog: bool,
 ) -> Result<BatchProgressReport> {
+    let batch_dir = work_dir.join("batches").join(batch_id);
+    if orchestrator::is_batch_frozen(&batch_dir) {
+        eprintln!("Batch {batch_id} is frozen (.frozen present); skipping sync-progress.");
+        return load_existing_progress(&batch_dir, batch_id, None)?.with_context(|| {
+            format!("batch {batch_id} is frozen (.frozen present) and has no progress.json")
+        });
+    }
+
     let (registry, catalog) = orchestrator::validate_config(config_dir)?;
     let sanitizer = orchestrator::build_sanitizer_config(work_dir);
     let s3_cfg = if publish_s3 {
@@ -203,7 +211,6 @@ pub fn sync_batch_progress(
         None
     };
 
-    let batch_dir = work_dir.join("batches").join(batch_id);
     fs::create_dir_all(&batch_dir)?;
 
     let existing_progress = load_existing_progress(&batch_dir, batch_id, s3_cfg.as_ref())?;

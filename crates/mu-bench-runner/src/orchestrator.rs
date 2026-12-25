@@ -181,6 +181,23 @@ struct CampaignContext<'a> {
     existing_runtimes: &'a BTreeMap<(String, String), RuntimeBuildRecord>,
 }
 
+/// Return `true` when `batch_dir` contains a `.frozen` marker preventing mutations or uploads.
+#[must_use]
+pub fn is_batch_frozen(batch_dir: &Path) -> bool {
+    batch_dir.join(".frozen").exists()
+}
+
+fn guard_frozen_batch(batch_dir: &Path, batch_id: &str, op: &str) -> Result<Option<BatchReport>> {
+    if !is_batch_frozen(batch_dir) {
+        return Ok(None);
+    }
+    eprintln!("Batch {batch_id} is frozen (.frozen present); skipping {op}.");
+    let report = load_existing_batch_report(batch_dir).with_context(|| {
+        format!("batch {batch_id} is frozen (.frozen present) and has no existing report")
+    })?;
+    Ok(Some(report))
+}
+
 /// Execute the automated benchmark campaign across selected runtimes and models.
 ///
 /// Phase 1 prepares (`fetch`/`build`/`install`/`configure`) all selected runtimes up front and
@@ -191,6 +208,11 @@ struct CampaignContext<'a> {
 /// # Errors
 /// Returns an error if config validation, sanitization, or final S3 publishing fails.
 pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
+    let batch_dir = opts.work_dir.join("batches").join(&opts.batch_id);
+    if let Some(report) = guard_frozen_batch(&batch_dir, &opts.batch_id, "campaign run")? {
+        return Ok(report);
+    }
+
     let (registry, catalog) = validate_config(&opts.config_dir)?;
     let repo_root = opts
         .config_dir
@@ -199,7 +221,6 @@ pub fn run_campaign(opts: &RunOptions) -> Result<BatchReport> {
         .to_path_buf();
     let sanitizer = build_sanitizer_config(&opts.work_dir);
 
-    let batch_dir = opts.work_dir.join("batches").join(&opts.batch_id);
     let batches_root = opts.work_dir.join("batches");
     let locks_dir = batch_dir.join("locks");
     let repro_dir = batch_dir.join("reproduce");
@@ -1283,6 +1304,11 @@ pub fn rescore_existing_batch(
     prune_unregistered_runtimes: bool,
     publish_s3: bool,
 ) -> Result<BatchReport> {
+    let batch_dir = work_dir.join("batches").join(batch_id);
+    if let Some(report) = guard_frozen_batch(&batch_dir, batch_id, "rescore-batch")? {
+        return Ok(report);
+    }
+
     let eval_path = config_dir.join("eval_suite.jsonl");
     let eval_raw = fs::read_to_string(&eval_path)
         .with_context(|| format!("failed reading eval suite {}", eval_path.display()))?;
@@ -1290,7 +1316,6 @@ pub fn rescore_existing_batch(
         .with_context(|| format!("invalid eval suite {}", eval_path.display()))?;
     let modality_eval_suite = load_all_modality_eval_suites(config_dir)?;
 
-    let batch_dir = work_dir.join("batches").join(batch_id);
     let mut report = load_existing_batch_report(&batch_dir)
         .with_context(|| format!("no existing batch report found in {}", batch_dir.display()))?;
     if prune_unregistered_runtimes {
@@ -1404,6 +1429,14 @@ fn finalize_and_publish_batch_with_progress(
     s3_cfg: Option<&S3Config>,
     progress_pub: Option<&mut ProgressPublisher>,
 ) -> Result<BatchReport> {
+    let batch_dir = work_dir.join("batches").join(&raw_report.batch_id);
+    if is_batch_frozen(&batch_dir) {
+        eprintln!(
+            "Batch {} is frozen (.frozen present); skipping artifact publication.",
+            raw_report.batch_id
+        );
+        return Ok(raw_report.clone());
+    }
     let report =
         write_and_publish_batch_artifacts(raw_report, work_dir, sanitizer, s3_cfg, true, true)?;
     let batch_dir = work_dir.join("batches").join(&report.batch_id);
@@ -1424,6 +1457,13 @@ fn write_and_publish_batch_artifacts(
     strict_s3: bool,
     include_static_dirs: bool,
 ) -> Result<BatchReport> {
+    let batch_dir = work_dir.join("batches").join(&raw_report.batch_id);
+    if is_batch_frozen(&batch_dir) {
+        bail!(
+            "batch {} is frozen (.frozen present); refusing to write or publish artifacts",
+            raw_report.batch_id
+        );
+    }
     let mut val = serde_json::to_value(raw_report)?;
     sanitize_json_value(&mut val, sanitizer);
     let sanitized_json = serde_json::to_string_pretty(&val)?;
@@ -3942,6 +3982,53 @@ esac
             serde_json::from_str(&fs::read_to_string(batch_dir.join("manifest.json")).unwrap())
                 .unwrap();
         assert_eq!(manifest["generated_at_utc"], rescored.generated_at_utc);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_campaign_and_rescore_skip_frozen_batch_without_mutating_files() {
+        let root = std::env::temp_dir().join(format!("mu_bench_frozen_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let work_dir = root.join("work");
+        let cfg_dir = root.join("config");
+        let batch_dir = work_dir.join("batches/2026-12");
+        fs::create_dir_all(&batch_dir).unwrap();
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(batch_dir.join(".frozen"), b"").unwrap();
+        let initial = serde_json::to_string_pretty(&BatchReport {
+            schema_version: "1.0.0".to_string(),
+            batch_id: "2026-12".to_string(),
+            generated_at_utc: "2026-12-22T00:00:00Z".to_string(),
+            ..BatchReport::default()
+        })
+        .unwrap();
+        let results_path = batch_dir.join("results.json");
+        fs::write(&results_path, &initial).unwrap();
+
+        let opts = RunOptions {
+            config_dir: cfg_dir.clone(),
+            work_dir: work_dir.clone(),
+            batch_id: "2026-12".to_string(),
+            runtime_filter: None,
+            model_filter: None,
+            wave_filter: None,
+            repeats: 1,
+            resume: true,
+            refresh_missing_accuracy: false,
+            skip_build: true,
+            merge: false,
+            publish_s3: false,
+        };
+        let run_res = run_campaign(&opts).unwrap();
+        assert_eq!(run_res.generated_at_utc, "2026-12-22T00:00:00Z");
+        let rescore_res =
+            super::rescore_existing_batch("2026-12", &cfg_dir, &work_dir, false, false, false)
+                .unwrap();
+        assert_eq!(rescore_res.generated_at_utc, "2026-12-22T00:00:00Z");
+        assert_eq!(fs::read_to_string(&results_path).unwrap(), initial);
+        assert!(!batch_dir.join("locks").exists());
+        assert!(!batch_dir.join("reproduce").exists());
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -658,6 +658,158 @@ mod tests {
         assert_eq!(live.columns[1].status, CellProgressStatus::Finished);
     }
 
+    const LEGACY_TEST_REGISTRY_TOML: &str = r#"
+schema_version = "1.0.0"
+
+[[runtimes]]
+id = "rt-active"
+display_name = "Active"
+enabled = true
+source_kind = "git"
+repo_url = "https://example.invalid/active.git"
+branch = "main"
+workflow_dir = "runtimes/rt-active"
+license = "MIT"
+category = "test"
+compiler_toolchain = "rustc"
+compile_flags = []
+
+[[runtimes.profiles]]
+id = "x100-rvv"
+display_name = "X100"
+cpu_cluster = "X100"
+cpu_affinity_mask = "0x00FF"
+threads = 4
+vlen_bits = 256
+ime_matrix = false
+runtime_flags = []
+
+[[runtimes]]
+id = "rt-legacy"
+display_name = "Legacy"
+enabled = false
+source_kind = "git"
+repo_url = "https://example.invalid/legacy.git"
+branch = "main"
+workflow_dir = "runtimes/rt-legacy"
+license = "MIT"
+category = "test"
+compiler_toolchain = "rustc"
+compile_flags = []
+
+[[runtimes.profiles]]
+id = "x100-rvv"
+display_name = "X100"
+cpu_cluster = "X100"
+cpu_affinity_mask = "0x00FF"
+threads = 4
+vlen_bits = 256
+ime_matrix = false
+runtime_flags = []
+"#;
+
+    const LEGACY_TEST_CATALOG_TOML: &str = r#"
+schema_version = "1.0.0"
+
+[[models]]
+id = "m-alpha"
+display_name = "Alpha"
+wave = 1
+family = "Test"
+architecture = "llama"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 1.0
+active_params_b = 1.0
+checkpoint_filename = "alpha.gguf"
+upstream_hf_repo = ""
+source_license = "MIT"
+default_n_ctx = 2048
+prompt_tokens = [128]
+gen_tokens = 64
+
+[[models]]
+id = "m-beta"
+display_name = "Beta"
+wave = 1
+family = "Test"
+architecture = "llama"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 2.0
+active_params_b = 2.0
+checkpoint_filename = "beta.gguf"
+upstream_hf_repo = ""
+source_license = "MIT"
+default_n_ctx = 2048
+prompt_tokens = [128]
+gen_tokens = 64
+"#;
+
+    #[test]
+    fn from_catalog_and_report_marks_unrecorded_unselected_column_cells_skipped() {
+        let registry =
+            RuntimeRegistry::from_toml_str(LEGACY_TEST_REGISTRY_TOML).expect("parse registry");
+        let catalog = ModelCatalog::from_toml_str(LEGACY_TEST_CATALOG_TOML).expect("parse catalog");
+        let active_rts: Vec<_> = registry.enabled_runtimes().into_iter().cloned().collect();
+        let prev = BatchReport {
+            schema_version: "1.0.0".to_string(),
+            batch_id: "2026-12".to_string(),
+            generated_at_utc: "2026-12-20T00:00:00Z".to_string(),
+            hardware_target: HardwareTargetSummary::default(),
+            runtimes: vec![
+                synthetic_runtime("rt-active", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                synthetic_runtime("rt-legacy", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            ],
+            models: catalog.models.clone(),
+            eval_suite: Vec::new(),
+            modality_eval_suite: Vec::new(),
+            results: vec![
+                synthetic_result("m-alpha", "rt-active", 10.0, 5.0, ResultStatus::Supported),
+                synthetic_result("m-beta", "rt-active", 12.0, 6.0, ResultStatus::Supported),
+                synthetic_result("m-alpha", "rt-legacy", 0.0, 0.0, ResultStatus::RuntimeError),
+            ],
+        };
+
+        let mat = BatchProgressReport::from_catalog_and_report(ProgressInit {
+            batch_id: "2026-12",
+            state: BatchLifecycleState::Finished,
+            now_utc: "2026-12-24T00:00:00Z",
+            selected_runtimes: &active_rts,
+            selected_models: &catalog.models,
+            prev_report: Some(&prev),
+            catalog: &catalog,
+            registry: &registry,
+            preserve_selected_existing: true,
+        });
+        assert_eq!(mat.total_cells, 4);
+        assert_eq!(mat.pending_cells, 0);
+        assert_eq!(mat.processing_cells, 0);
+        assert_eq!(mat.finished_cells, 4);
+        let legacy_col = mat
+            .columns
+            .iter()
+            .position(|c| c.runtime_id == "rt-legacy")
+            .unwrap();
+        assert_eq!(mat.columns[legacy_col].status, CellProgressStatus::Finished);
+        let alpha_legacy = &mat
+            .rows
+            .iter()
+            .find(|r| r.model_id == "m-alpha")
+            .unwrap()
+            .cells[legacy_col];
+        assert_eq!(alpha_legacy.status, CellProgressStatus::Finished);
+        assert_eq!(alpha_legacy.result_status, Some(ResultStatus::RuntimeError));
+        let beta_legacy = &mat
+            .rows
+            .iter()
+            .find(|r| r.model_id == "m-beta")
+            .unwrap()
+            .cells[legacy_col];
+        assert_eq!(beta_legacy.status, CellProgressStatus::Finished);
+        assert_eq!(beta_legacy.result_status, Some(ResultStatus::Skipped));
+    }
+
     #[test]
     fn modality_gating_workload_validation_and_media_verifiers_work() {
         assert_eq!(ModelModality::ALL.len(), 13);

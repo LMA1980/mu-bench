@@ -150,6 +150,10 @@ fn main() -> Result<()> {
             publish_s3,
         } => {
             let bid = batch_id.unwrap_or_else(|| Utc::now().format("%Y-%m").to_string());
+            if orchestrator::is_batch_frozen(&work_dir.join("batches").join(&bid)) {
+                println!("Batch {bid} is frozen (.frozen present); skipping campaign run.");
+                return Ok(());
+            }
             let opts = orchestrator::RunOptions {
                 config_dir,
                 work_dir,
@@ -245,6 +249,10 @@ fn run_rescore_batch(
     prune_unregistered_runtimes: bool,
     publish_s3: bool,
 ) -> Result<()> {
+    if orchestrator::is_batch_frozen(&work_dir.join("batches").join(batch_id)) {
+        println!("Batch {batch_id} is frozen (.frozen present); skipping rescore-batch.");
+        return Ok(());
+    }
     let report = orchestrator::rescore_existing_batch(
         batch_id,
         config_dir,
@@ -306,6 +314,10 @@ fn run_import_markdown(
     work_dir: &std::path::Path,
     publish_s3: bool,
 ) -> Result<()> {
+    if orchestrator::is_batch_frozen(&work_dir.join("batches").join(batch_id)) {
+        println!("Batch {batch_id} is frozen (.frozen present); skipping import-markdown.");
+        return Ok(());
+    }
     let (registry, catalog) = orchestrator::validate_config(config_dir)?;
     let sanitizer = orchestrator::build_sanitizer_config(work_dir);
     let raw = import_md::parse_benchmarks_markdown(input, batch_id, &registry, &catalog)?;
@@ -332,6 +344,10 @@ fn run_sync_progress(
     force_finished: bool,
     full_catalog: bool,
 ) -> Result<()> {
+    if orchestrator::is_batch_frozen(&work_dir.join("batches").join(batch_id)) {
+        println!("Batch {batch_id} is frozen (.frozen present); skipping sync-progress.");
+        return Ok(());
+    }
     let progress = progress::sync_batch_progress(
         batch_id,
         config_dir,

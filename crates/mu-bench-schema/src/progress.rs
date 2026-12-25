@@ -242,9 +242,9 @@ impl BatchProgressReport {
             row.cells = columns
                 .iter()
                 .map(|col| {
-                    let targeted = model_selected
-                        && selected_col_keys
-                            .contains(&(col.runtime_id.clone(), col.profile_id.clone()));
+                    let col_selected = selected_col_keys
+                        .contains(&(col.runtime_id.clone(), col.profile_id.clone()));
+                    let targeted = model_selected && col_selected;
                     let prev_hit = prev_cells.get(&(
                         row.model_id.clone(),
                         col.runtime_id.clone(),
@@ -254,6 +254,7 @@ impl BatchProgressReport {
                         col,
                         prev_hit,
                         init.preserve_selected_existing || !targeted,
+                        !col_selected,
                     )
                 })
                 .collect();
@@ -322,7 +323,7 @@ impl BatchProgressReport {
                         col.runtime_id.clone(),
                         col.profile_id.clone(),
                     ));
-                    build_cell_from_prior(col, hit, true)
+                    build_cell_from_prior(col, hit, true, false)
                 })
                 .collect();
         }
@@ -555,6 +556,7 @@ fn build_cell_from_prior(
     col: &RuntimeColumnProgress,
     prev_hit: Option<&(ResultStatus, Option<String>)>,
     keep_finished: bool,
+    skip_unrecorded: bool,
 ) -> ProgressCell {
     if let Some((res_status, ts)) = prev_hit {
         if keep_finished {
@@ -566,6 +568,15 @@ fn build_cell_from_prior(
                 updated_at_utc: ts.clone(),
             };
         }
+    }
+    if skip_unrecorded {
+        return ProgressCell {
+            runtime_id: col.runtime_id.clone(),
+            profile_id: col.profile_id.clone(),
+            status: CellProgressStatus::Finished,
+            result_status: Some(ResultStatus::Skipped),
+            updated_at_utc: None,
+        };
     }
     ProgressCell {
         runtime_id: col.runtime_id.clone(),
