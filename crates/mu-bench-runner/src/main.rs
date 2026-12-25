@@ -1,6 +1,7 @@
 //! Automated unattended RVA23 / `SpacemiT` K3 benchmark orchestrator CLI.
 
 mod import_md;
+mod nvme_telemetry;
 mod orchestrator;
 mod pin;
 mod progress;
@@ -373,7 +374,7 @@ mod tests {
                 .iter()
                 .any(|r| r.id == "ik-llama-cpp" || r.id == "bitnet-cpp")
         );
-        assert_eq!(cat.models.len(), 101);
+        assert_eq!(cat.models.len(), 112);
     }
 
     #[test]

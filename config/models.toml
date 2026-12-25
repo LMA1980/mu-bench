@@ -17,7 +17,7 @@ modality = "causal_lm"
 default_n_ctx = 2048
 prompt_tokens = [128, 512]
 gen_tokens = 64
-structural_unsupported_reason = "109B MoE Q4_K_M (~65 GiB) exceeds SpacemiT K3 32 GiB physical LPDDR5 and 28 GiB bounded RLIMIT_MEMLOCK ceiling"
+structural_unsupported_reason = "109B MoE Q4_K_M (~65 GiB) exceeds 32 GiB RAM / 28 GiB RLIMIT_MEMLOCK without ADR-048 zero-copy NVMe tiered streaming"
 structural_unsupported_except_runtimes = ["jero-engine"]
 
 [[models]]
@@ -98,7 +98,7 @@ modality = "causal_lm"
 default_n_ctx = 2048
 prompt_tokens = [128, 512]
 gen_tokens = 64
-structural_unsupported_reason = "35B MoE + 20B Engram + 2B MTP Q4_K_M (~30.6-36 GiB) exceeds SpacemiT K3 28 GiB bounded RLIMIT_MEMLOCK ceiling and 32 GiB physical LPDDR5 headroom"
+structural_unsupported_reason = "35B MoE + 20B Engram + 2B MTP Q4_K_M (~30.6-36 GiB) exceeds 28 GiB RLIMIT_MEMLOCK without ADR-048 zero-copy NVMe tiered streaming"
 structural_unsupported_except_runtimes = ["jero-engine"]
 
 [[models]]
@@ -118,7 +118,7 @@ modality = "causal_lm"
 default_n_ctx = 2048
 prompt_tokens = [128, 512]
 gen_tokens = 64
-structural_unsupported_reason = "Published exclusively as split NVFP4 SafeTensors tensor layers on Ollama; no causal text GGUF checkpoint available"
+structural_unsupported_reason = "Published as split NVFP4 SafeTensors tensor layers; requires multi-shard NVFP4 zero-copy NVMe streaming (ADR-048)"
 structural_unsupported_except_runtimes = ["jero-engine"]
 
 [[models]]
@@ -1953,3 +1953,215 @@ gen_tokens = 64
 
 [models.workload]
 speculative_draft_k = 4
+
+[[models]]
+id = "dory2.0-4b-q4_k_m"
+display_name = "NVIDIA Nemotron-Labs Dory2.0-4B (Q4_K_M)"
+wave = 3
+family = "NVIDIA Dory 2.0 Looped Hybrid"
+architecture = "dory2"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 2.85
+active_params_b = 4.000
+checkpoint_filename = "NVIDIA-Nemotron-Labs-Dory2.0-4B-Q4_K_M.gguf"
+upstream_hf_repo = "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+structural_unsupported_reason = "Looped hybrid Gated DeltaProduct (dory2) requires custom loop/GDP recipe support"
+structural_unsupported_except_runtimes = ["jero-engine"]
+
+[[models]]
+id = "dory2.0-4b-nvfp4"
+display_name = "NVIDIA Nemotron-Labs Dory2.0-4B (NVFP4)"
+wave = 3
+family = "NVIDIA Dory 2.0 Looped Hybrid"
+architecture = "dory2"
+quantization = "NVFP4"
+format = "SafeTensors"
+size_gib = 2.30
+active_params_b = 4.000
+checkpoint_filename = "NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4"
+upstream_hf_repo = "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4"
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+structural_unsupported_reason = "NVFP4 SafeTensors looped hybrid Gated DeltaProduct (dory2)"
+structural_unsupported_except_runtimes = ["jero-engine"]
+
+[[models]]
+id = "gemma3n-e4b"
+display_name = "Google Gemma-3n-E4B-IT (MatFormer PLE)"
+wave = 4
+family = "Google Gemma 3n"
+architecture = "gemma3n"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 4.60
+active_params_b = 4.000
+checkpoint_filename = "gemma-3n-E4B-it-Q4_K_M.gguf"
+upstream_hf_repo = ""
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "falcon-h1-7b"
+display_name = "TII Falcon-H1-7B-Instruct (Parallel Mamba-2 + GQA)"
+wave = 5
+family = "TII Falcon-H1 Hybrid"
+architecture = "falcon-h1"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 4.50
+active_params_b = 7.000
+checkpoint_filename = "falcon-h1-7b-Q4_K_M.gguf"
+upstream_hf_repo = ""
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "falcon-h1-34b"
+display_name = "TII Falcon-H1-34B-Instruct (NVMe Zero-Copy)"
+wave = 8
+family = "TII Falcon-H1 Hybrid"
+architecture = "falcon-h1"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 21.00
+active_params_b = 34.000
+checkpoint_filename = "falcon-h1-34b-Q4_K_M.gguf"
+upstream_hf_repo = ""
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "qwen3-next-80b-a3b"
+display_name = "Alibaba Qwen3-Next-80B-A3B (NVMe Zero-Copy MoE)"
+wave = 8
+family = "Alibaba Qwen3-Next"
+architecture = "qwen3next"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 48.00
+active_params_b = 3.000
+checkpoint_filename = "qwen3-next-80b-a3b-Q4_K_M.gguf"
+upstream_hf_repo = ""
+source_license = "Apache-2.0"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+structural_unsupported_reason = "80B hybrid Gated DeltaNet MoE (~48 GiB) exceeds 28 GiB RLIMIT_MEMLOCK without ADR-048 zero-copy NVMe tiered streaming"
+structural_unsupported_except_runtimes = ["jero-engine"]
+
+[[models]]
+id = "kimi-linear-48b-a3b"
+display_name = "Moonshot Kimi-Linear-48B-A3B (NVMe Zero-Copy KDA MoE)"
+wave = 8
+family = "Moonshot Kimi-Linear"
+architecture = "kimi_linear"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 29.00
+active_params_b = 3.000
+checkpoint_filename = "kimi-linear-48b-a3b-Q4_K_M.gguf"
+upstream_hf_repo = ""
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+structural_unsupported_reason = "48B Kimi-Delta-Attention MoE (~29 GiB) exceeds 28 GiB RLIMIT_MEMLOCK without ADR-048 zero-copy NVMe tiered streaming"
+structural_unsupported_except_runtimes = ["jero-engine"]
+
+[[models]]
+id = "apertus-8b"
+display_name = "Swiss AI Apertus-8B (xIELU)"
+wave = 5
+family = "Swiss AI Apertus"
+architecture = "apertus"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 5.00
+active_params_b = 8.000
+checkpoint_filename = "apertus-8b-Q4_K_M.gguf"
+upstream_hf_repo = ""
+source_license = "Apache-2.0"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "apertus-70b"
+display_name = "Swiss AI Apertus-70B (xIELU, NVMe Zero-Copy)"
+wave = 8
+family = "Swiss AI Apertus"
+architecture = "apertus"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 42.00
+active_params_b = 70.000
+checkpoint_filename = "apertus-70b-Q4_K_M.gguf"
+upstream_hf_repo = ""
+source_license = "Apache-2.0"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+structural_unsupported_reason = "70B xIELU dense model (~42 GiB) exceeds 28 GiB RLIMIT_MEMLOCK without ADR-048 zero-copy NVMe tiered streaming"
+structural_unsupported_except_runtimes = ["jero-engine"]
+
+[[models]]
+id = "mistral4-24b"
+display_name = "Mistral 4 24B (BF16 down-proj)"
+wave = 7
+family = "Mistral 4"
+architecture = "mistral4"
+quantization = "Q4_K_M"
+format = "GGUF"
+size_gib = 15.00
+active_params_b = 24.000
+checkpoint_filename = "mistral4-24b-Q4_K_M.gguf"
+upstream_hf_repo = ""
+source_license = "Upstream"
+modality = "causal_lm"
+default_n_ctx = 2048
+prompt_tokens = [128, 512]
+gen_tokens = 64
+
+[[models]]
+id = "qwen3tts-0.6b"
+display_name = "Alibaba Qwen3-TTS-0.6B (GGUF Audio)"
+wave = 8
+family = "Speech Synthesis (TTS)"
+architecture = "qwen3tts"
+quantization = "Q8_0"
+format = "GGUF"
+size_gib = 0.65
+active_params_b = 0.600
+checkpoint_filename = "qwen3tts-0.6b-Q8_0.gguf"
+upstream_hf_repo = ""
+source_license = "Apache-2.0"
+modality = "text_to_speech"
+default_n_ctx = 512
+prompt_tokens = [64]
+gen_tokens = 128
+
+[models.workload]
+sample_rate_hz = 24000
+audio_duration_secs = 5
