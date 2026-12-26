@@ -2330,10 +2330,20 @@ fn run_workflow_step(
 }
 
 fn read_json_or_default<T: Default + for<'de> Deserialize<'de>>(path: &Path) -> T {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    let Ok(raw) = fs::read_to_string(path) else {
+        return T::default();
+    };
+    if raw.trim().is_empty() {
+        return T::default();
+    }
+    match serde_json::from_str(&raw) {
+        Ok(val) => val,
+        Err(err) => {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("json");
+            eprintln!("warning: failed to parse {name}: {err}");
+            T::default()
+        }
+    }
 }
 
 fn has_staged_binary(stage_dir: &Path) -> bool {

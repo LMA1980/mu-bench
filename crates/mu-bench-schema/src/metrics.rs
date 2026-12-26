@@ -148,7 +148,7 @@ pub struct ComputeStageMetrics {
     /// Estimated compute throughput (`2 * active_params_b * prefill_tok_per_s`) in GOPS.
     pub estimated_gops: f64,
     /// Optional encoder / embedding forward latency in milliseconds.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_stat_or_scalar")]
     pub encode_latency_ms: Option<StatSummary>,
     /// Optional items/sec throughput for non-autoregressive encoders.
     #[serde(default)]
@@ -551,5 +551,54 @@ impl ResultStatus {
     #[must_use]
     pub const fn is_supported(self) -> bool {
         matches!(self, Self::Supported)
+    }
+}
+
+fn deserialize_opt_stat_or_scalar<'de, D>(deserializer: D) -> Result<Option<StatSummary>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StatOrScalar {
+        Stat(StatSummary),
+        Scalar(f64),
+    }
+
+    let opt: Option<StatOrScalar> = Option::deserialize(deserializer)?;
+    match opt {
+        None => Ok(None),
+        Some(StatOrScalar::Stat(summary)) => Ok(Some(summary)),
+        Some(StatOrScalar::Scalar(val)) if val.is_finite() => {
+            Ok(Some(StatSummary::from_samples(&[val])))
+        }
+        Some(StatOrScalar::Scalar(val)) => Err(serde::de::Error::custom(format!(
+            "encode_latency_ms must be finite, got {val}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_stage_encode_latency_accepts_null_stat_and_scalar() {
+        let null_json = r#"{"forward_ms_per_token":1.0,"effective_mem_bw_gbps":2.0,"estimated_gops":3.0,"encode_latency_ms":null}"#;
+        let parsed_null: ComputeStageMetrics = serde_json::from_str(null_json).unwrap();
+        assert_eq!(parsed_null.encode_latency_ms, None);
+
+        let stat_json = r#"{"forward_ms_per_token":1.0,"effective_mem_bw_gbps":2.0,"estimated_gops":3.0,"encode_latency_ms":{"mean":8.5,"stddev":0.2,"min":8.3,"max":8.7,"p50":8.5,"p95":8.7,"samples":3}}"#;
+        let parsed_stat: ComputeStageMetrics = serde_json::from_str(stat_json).unwrap();
+        let s = parsed_stat.encode_latency_ms.unwrap();
+        assert_eq!(s.samples, 3);
+        assert!((s.mean - 8.5).abs() < 1e-9);
+
+        let scalar_json = r#"{"forward_ms_per_token":1.0,"effective_mem_bw_gbps":2.0,"estimated_gops":3.0,"encode_latency_ms":8.34}"#;
+        let parsed_scalar: ComputeStageMetrics = serde_json::from_str(scalar_json).unwrap();
+        let sc = parsed_scalar.encode_latency_ms.unwrap();
+        assert_eq!(sc.samples, 1);
+        assert!((sc.mean - 8.34).abs() < 1e-9);
+        assert!((sc.p50 - 8.34).abs() < 1e-9);
     }
 }
