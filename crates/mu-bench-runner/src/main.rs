@@ -44,6 +44,8 @@ enum Commands {
         #[arg(long, value_delimiter = ',')]
         runtimes: Option<Vec<String>>,
         #[arg(long, value_delimiter = ',')]
+        profiles: Option<Vec<String>>,
+        #[arg(long, value_delimiter = ',')]
         models: Option<Vec<String>>,
         #[arg(long)]
         wave: Option<u8>,
@@ -140,6 +142,7 @@ fn main() -> Result<()> {
             work_dir,
             batch_id,
             runtimes,
+            profiles,
             models,
             wave,
             repeats,
@@ -159,6 +162,7 @@ fn main() -> Result<()> {
                 work_dir,
                 batch_id: bid,
                 runtime_filter: runtimes,
+                profile_filter: profiles,
                 model_filter: models,
                 wave_filter: wave,
                 repeats,

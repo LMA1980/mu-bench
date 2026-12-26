@@ -36,6 +36,7 @@ cpu_affinity_mask = "0x00FF"
 threads = 8
 vlen_bits = 256
 ime_matrix = false
+target_archs = ["riscv64"]
 runtime_flags = ["--cluster", "x100", "--cores", "0x00FF", "--ime", "off", "--threads", "8", "--coord", "rayon", "--no-mlock"]
 
 [[runtimes.profiles]]
@@ -46,6 +47,7 @@ cpu_affinity_mask = "0xFF00"
 threads = 8
 vlen_bits = 1024
 ime_matrix = true
+target_archs = ["riscv64"]
 runtime_flags = ["--cluster", "a100", "--ime", "on", "--threads", "8", "--coord", "rayon", "--no-mlock"]
 
 [[runtimes.profiles]]
@@ -56,7 +58,52 @@ cpu_affinity_mask = "0xFFFF"
 threads = 16
 vlen_bits = 1024
 ime_matrix = true
+target_archs = ["riscv64"]
 runtime_flags = ["--phase-policy", "a100-prefill-x100-decode", "--cores", "0xFFFF", "--threads", "16", "--ime", "on", "--coord", "rayon", "--no-mlock"]
+
+[[runtimes.profiles]]
+id = "m5-all"
+display_name = "Apple M5 All Cores (ARMv9.2-A + SME2)"
+cpu_cluster = "M5-All"
+cpu_affinity_mask = "0x7FFF"
+threads = 15
+vlen_bits = 512
+ime_matrix = true
+target_archs = ["aarch64"]
+runtime_flags = ["--cluster", "m5-all", "--coord", "rayon", "--no-mlock"]
+
+[[runtimes.profiles]]
+id = "m5-super"
+display_name = "Apple M5 Super Cores (ARMv9.2-A + SME2)"
+cpu_cluster = "M5-Super"
+cpu_affinity_mask = "0x001F"
+threads = 5
+vlen_bits = 512
+ime_matrix = true
+target_archs = ["aarch64"]
+runtime_flags = ["--cluster", "m5-super", "--coord", "rayon", "--no-mlock"]
+
+[[runtimes.profiles]]
+id = "m5-perf"
+display_name = "Apple M5 Pro/Max Performance Cores (ARMv9.2-A + SME2)"
+cpu_cluster = "M5-Performance"
+cpu_affinity_mask = "0x7FE0"
+threads = 10
+vlen_bits = 512
+ime_matrix = true
+target_archs = ["aarch64"]
+runtime_flags = ["--cluster", "m5-perf", "--coord", "rayon", "--no-mlock"]
+
+[[runtimes.profiles]]
+id = "m5-eff"
+display_name = "Apple M5 Efficiency Cores (ARMv9.2-A)"
+cpu_cluster = "M5-Efficiency"
+cpu_affinity_mask = "0x03F0"
+threads = 6
+vlen_bits = 128
+ime_matrix = false
+target_archs = ["aarch64"]
+runtime_flags = ["--cluster", "m5-eff", "--coord", "rayon", "--no-mlock"]
 
 [[runtimes.companion_repos]]
 name = "jero-core"

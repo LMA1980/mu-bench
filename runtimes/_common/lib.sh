@@ -175,35 +175,54 @@ mu_kill_process_tree() {
   local root_pid="${1:-}"
   [[ -z "${root_pid}" ]] && return 0
   python3 - "${root_pid}" <<'PY'
-import os, pathlib, signal, sys, time
+import os, pathlib, signal, subprocess, sys, time
 
 root_pid = int(sys.argv[1])
 
 def collect_tree(pid):
     children = {}
-    for entry in pathlib.Path("/proc").iterdir():
-        if not entry.name.isdigit():
-            continue
-        p = int(entry.name)
-        try:
-            txt = (entry / "status").read_text(encoding="utf-8", errors="replace")
-        except Exception:
-            continue
-        for ln in txt.splitlines():
-            if ln.startswith("PPid:"):
-                ppid = int(ln.split()[1])
-                children.setdefault(ppid, []).append(p)
-                break
+    proc_dir = pathlib.Path("/proc")
+    if proc_dir.is_dir():
+        for entry in proc_dir.iterdir():
+            if not entry.name.isdigit():
+                continue
+            p = int(entry.name)
+            try:
+                txt = (entry / "status").read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                continue
+            for ln in txt.splitlines():
+                if ln.startswith("PPid:"):
+                    ppid = int(ln.split()[1])
+                    children.setdefault(ppid, []).append(p)
+                    break
+        order = []
+        seen = set()
+        def dfs(cur):
+            if cur in seen:
+                return
+            seen.add(cur)
+            for ch in children.get(cur, ()):
+                dfs(ch)
+            order.append(cur)
+        dfs(pid)
+        return order
+
     order = []
     seen = set()
-    def dfs(cur):
+    def dfs_pgrep(cur):
         if cur in seen:
             return
         seen.add(cur)
-        for ch in children.get(cur, ()):
-            dfs(ch)
+        try:
+            out = subprocess.check_output(["pgrep", "-P", str(cur)], text=True, stderr=subprocess.DEVNULL)
+            for ln in out.splitlines():
+                if ln.strip().isdigit():
+                    dfs_pgrep(int(ln.strip()))
+        except Exception:
+            pass
         order.append(cur)
-    dfs(pid)
+    dfs_pgrep(pid)
     return order
 
 for sig, wait_s in ((signal.SIGTERM, 0.5), (signal.SIGKILL, 0.0)):
@@ -298,23 +317,51 @@ mu_emit_technical_config() {
   local runtime_flags_json="$4"
 
   python3 - "$out_json" "$compiler_banner" "$compile_flags_json" "$runtime_flags_json" <<'PY'
-import json, os, platform, sys
+import json, os, platform, subprocess, sys
 out_json, cc_banner, cflags_raw, rflags_raw = sys.argv[1:5]
+sys_name = platform.system()
+mach = platform.machine().lower()
+if sys_name == "Darwin" and mach in ("arm64", "aarch64"):
+    def sysctl_val(k):
+        try:
+            return subprocess.check_output(["sysctl", "-n", k], text=True, stderr=subprocess.DEVNULL).strip()
+        except Exception:
+            return ""
+    brand = sysctl_val("machdep.cpu.brand_string") or "Apple Silicon"
+    mem_b = int(sysctl_val("hw.memsize") or "0")
+    total_mib = mem_b // (1024 * 1024) if mem_b > 0 else 24576
+    has_sme2 = sysctl_val("hw.optional.arm.FEAT_SME2") == "1"
+    soc = f"{brand} (aarch64)"
+    isa_profile = "ARMv9.2-A + NEON/DotProd/I8MM + SME2" if has_sme2 else "ARMv9.2-A + NEON/DotProd/I8MM"
+    default_cluster = "M5-All"
+    default_mask = "0x7FFF"
+    default_threads = str(os.cpu_count() or 10)
+    default_vlen = "512" if has_sme2 else "128"
+    memlock_mib = max(total_mib // 2, total_mib - 4096)
+else:
+    soc = "SpacemiT K3 (riscv64)"
+    isa_profile = "RVA23 + RVV 1.0"
+    default_cluster = "X100"
+    default_mask = "0x00FF"
+    default_threads = "8"
+    default_vlen = "256"
+    memlock_mib = 28672
+
 doc = {
-    "soc": "SpacemiT K3 (riscv64)",
-    "isa_profile": "RVA23 + RVV 1.0",
+    "soc": soc,
+    "isa_profile": isa_profile,
     "kernel_release": platform.release(),
-    "cpu_cluster": os.environ.get("MU_BENCH_CLUSTER", "X100"),
-    "cpu_affinity_mask": os.environ.get("MU_BENCH_MASK", "0x00FF"),
-    "threads": int(os.environ.get("MU_BENCH_THREADS", "8")),
-    "vlen_bits": int(os.environ.get("MU_BENCH_VLEN_BITS", "256")),
+    "cpu_cluster": os.environ.get("MU_BENCH_CLUSTER", default_cluster),
+    "cpu_affinity_mask": os.environ.get("MU_BENCH_MASK", default_mask),
+    "threads": int(os.environ.get("MU_BENCH_THREADS", default_threads)),
+    "vlen_bits": int(os.environ.get("MU_BENCH_VLEN_BITS", default_vlen)),
     "ime_matrix": os.environ.get("MU_BENCH_IME", "false").lower() == "true",
     "compiler_toolchain": cc_banner,
     "compile_flags": json.loads(cflags_raw),
     "runtime_flags": json.loads(rflags_raw),
     "n_ctx": int(os.environ.get("MU_BENCH_N_CTX", "2048")),
     "temperature": 0.0,
-    "memlock_ceiling_mib": 28672,
+    "memlock_ceiling_mib": memlock_mib,
 }
 with open(out_json, "w", encoding="utf-8") as fh:
     json.dump(doc, fh, indent=2)
@@ -355,7 +402,8 @@ except subprocess.TimeoutExpired:
     sys.stderr.write(f"execution timed out after {timeout_s}s\n")
     rc = 124
 ru = resource.getrusage(resource.RUSAGE_CHILDREN)
-rss_out.write_text(f"Maximum resident set size (kbytes): {int(ru.ru_maxrss)}\n", encoding="utf-8")
+rss_kib = int(ru.ru_maxrss) // 1024 if sys.platform == "darwin" else int(ru.ru_maxrss)
+rss_out.write_text(f"Maximum resident set size (kbytes): {rss_kib}\n", encoding="utf-8")
 sys.exit(rc)
 PY
 }

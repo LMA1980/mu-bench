@@ -35,15 +35,24 @@ PY
     mu_emit_git_provenance "${SRC_DIR}" "${MU_BENCH_REPO_URL}" "${MU_BENCH_BRANCH}" "${OUT_DIR}/provenance.json" "${LOCK_REL}" "${COMPANIONS}"
     ;;
   build)
-    RUSTFLAGS="-C target-feature=+v" cargo build --release --manifest-path "${SRC_DIR}/Cargo.toml" --bin jero-diag
+    if [[ "$(uname -m)" == "riscv64" ]]; then
+      RUSTFLAGS="-C target-feature=+v" cargo build --release --manifest-path "${SRC_DIR}/Cargo.toml" --bin jero-diag
+    else
+      cargo build --release --manifest-path "${SRC_DIR}/Cargo.toml" --bin jero-diag
+    fi
     ;;
   install)
     install -m 755 "${SRC_DIR}/target/release/jero-diag" "${STAGE_DIR}/bin/jero-diag"
     ;;
   configure)
     RUSTC_VER="$(rustc --version)"
+    if [[ "$(uname -m)" == "riscv64" ]]; then
+      CFLAGS_JSON='["RUSTFLAGS=-C target-feature=+v","cargo build --release --bin jero-diag"]'
+    else
+      CFLAGS_JSON='["cargo build --release --bin jero-diag"]'
+    fi
     mu_emit_technical_config "${OUT_DIR}/technical_config.json" "${RUSTC_VER}" \
-      '["RUSTFLAGS=-C target-feature=+v","cargo build --release --bin jero-diag"]' \
+      "${CFLAGS_JSON}" \
       "${MU_BENCH_RUNTIME_FLAGS_JSON:-[]}"
     ;;
   execute)

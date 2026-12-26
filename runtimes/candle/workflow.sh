@@ -28,15 +28,24 @@ case "${CMD}" in
   build)
     sed "s|__CANDLE_SRC__|${SRC_DIR}|g" "${SCRIPT_DIR}/harness/Cargo.toml.in" > "${HARNESS_BUILD}/Cargo.toml"
     cp "${SCRIPT_DIR}/harness/src/main.rs" "${HARNESS_BUILD}/src/main.rs"
-    RUSTFLAGS="-C target-feature=+v" cargo build --release --manifest-path "${HARNESS_BUILD}/Cargo.toml"
+    if [[ "$(uname -m)" == "riscv64" ]]; then
+      RUSTFLAGS="-C target-feature=+v" cargo build --release --manifest-path "${HARNESS_BUILD}/Cargo.toml"
+    else
+      cargo build --release --manifest-path "${HARNESS_BUILD}/Cargo.toml"
+    fi
     ;;
   install)
     install -m 755 "${HARNESS_BUILD}/target/release/candle-k3-bench" "${STAGE_DIR}/bin/candle-k3-bench"
     ;;
   configure)
     RUSTC_VER="$(rustc --version)"
+    if [[ "$(uname -m)" == "riscv64" ]]; then
+      CFLAGS_JSON='["RUSTFLAGS=-C target-feature=+v","cargo build --release --bin candle-k3-bench"]'
+    else
+      CFLAGS_JSON='["cargo build --release --bin candle-k3-bench"]'
+    fi
     mu_emit_technical_config "${OUT_DIR}/technical_config.json" "${RUSTC_VER}" \
-      '["RUSTFLAGS=-C target-feature=+v","cargo build --release --bin candle-k3-bench"]' \
+      "${CFLAGS_JSON}" \
       "${MU_BENCH_RUNTIME_FLAGS_JSON:-[]}"
     ;;
   execute)
