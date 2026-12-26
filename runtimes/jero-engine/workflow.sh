@@ -167,10 +167,12 @@ for cand in (parity_p, stdout_p):
                 payload = None
 
 wall_ms = max(0.0, (end_ns - start_ns) / 1_000_000.0)
-wall_s = wall_ms / 1000.0
+raw_synth_ms = float((payload or {}).get("synthesis_ms") or 0.0) if isinstance(payload, dict) else 0.0
+synth_ms = raw_synth_ms if raw_synth_ms > 0.0 else wall_ms
+synth_s = synth_ms / 1000.0
 primary_tput = 0.0
 artifacts_dir = out_dir / "artifacts"
-if wall_s > 0.0 and rc == 0:
+if synth_s > 0.0 and rc == 0:
     if media_kind in ("audio", "music"):
         wav_p = artifacts_dir / "sample.wav"
         if wav_p.is_file():
@@ -178,21 +180,22 @@ if wall_s > 0.0 and rc == 0:
                 with wave.open(str(wav_p), "rb") as wf:
                     rate = wf.getframerate()
                     if rate > 0:
-                        primary_tput = (wf.getnframes() / float(rate)) / wall_s
+                        primary_tput = (wf.getnframes() / float(rate)) / synth_s
             except Exception:
                 primary_tput = 0.0
     elif media_kind == "image":
-        primary_tput = 2.0 / wall_s
+        primary_tput = 2.0 / synth_s
     elif media_kind == "video":
-        primary_tput = 2.0 / wall_s
+        primary_tput = 2.0 / synth_s
     elif media_kind in ("svg", "glb"):
-        primary_tput = 1.0 / wall_s
+        primary_tput = 1.0 / synth_s
 
 out_doc = {
     "mode": "media_parity",
     "exit_code": rc,
     "peak_rss_mib": rss_kb / 1024.0,
     "wall_ms": wall_ms,
+    "synthesis_ms": synth_ms,
     "modality": modality,
     "media_kind": media_kind,
     "model_id": model_id,
@@ -429,6 +432,8 @@ if rc != 0 or not payload:
 
 if raw.get("mode") == "media_parity":
     wall_ms = float(raw.get("wall_ms", 0.0))
+    raw_synth_ms = float(payload.get("synthesis_ms") or raw.get("synthesis_ms") or 0.0)
+    synth_ms = raw_synth_ms if raw_synth_ms > 0.0 else wall_ms
     rss_mib = float(raw.get("peak_rss_mib", 0.0))
     primary_unit = str(raw.get("primary_unit") or "items_per_sec")
     primary_tput = float(raw.get("primary_throughput", 0.0))
@@ -468,11 +473,11 @@ if raw.get("mode") == "media_parity":
             "load": {"load_ms": mstat(0.0), "repack_ms": None, "weights_mib": size_gib * 1024.0, "peak_rss_mib": rss_mib},
             "prefill": {"prompt_tokens": 0, "ttft_ms": mstat(0.0), "prefill_ms": mstat(0.0), "prefill_tok_per_s": mstat(0.0)},
             "compute": {"forward_ms_per_token": 0.0, "effective_mem_bw_gbps": 0.0, "estimated_gops": 0.0, "encode_latency_ms": None, "items_per_s": primary_tput if primary_unit == "items_per_sec" else None},
-            "decode": {"generated_tokens": 0, "decode_ms": mstat(wall_ms), "tpot_ms": mstat(0.0), "decode_tok_per_s": mstat(0.0)},
+            "decode": {"generated_tokens": 0, "decode_ms": mstat(synth_ms), "tpot_ms": mstat(0.0), "decode_tok_per_s": mstat(0.0)},
             "modality_pipeline": {
                 "primary_unit": primary_unit,
                 "primary_throughput": mstat(primary_tput),
-                "synthesis_decode_ms": wall_ms,
+                "synthesis_decode_ms": synth_ms,
             },
         },
         "verification": {
@@ -589,7 +594,7 @@ doc = {
     "stages": {
         "load": {"load_ms": stat(load_ms), "repack_ms": None, "weights_mib": size_gib * 1024.0, "peak_rss_mib": rss_mib},
         "prefill": {"prompt_tokens": p_actual, "ttft_ms": stat(ttft_mean, ttft_std, ttft_s), "prefill_ms": stat(pref_ms), "prefill_tok_per_s": stat(pref_mean, pref_std, pref_s)},
-        "compute": {"forward_ms_per_token": tpot, "effective_mem_bw_gbps": bw, "estimated_gops": gops, "encode_latency_ms": encode_latency_ms, "items_per_s": items_per_s},
+        "compute": {"forward_ms_per_token": tpot, "effective_mem_bw_gbps": bw, "estimated_gops": gops, "encode_latency_ms": stat(encode_latency_ms) if encode_latency_ms is not None else None, "items_per_s": items_per_s},
         "decode": {"generated_tokens": g_actual, "decode_ms": stat(dec_ms), "tpot_ms": stat(tpot), "decode_tok_per_s": stat(dec_mean, dec_std, dec_s)},
     },
     "verification": verif,

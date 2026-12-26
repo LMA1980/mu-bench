@@ -561,7 +561,8 @@ mod tests {
             }
         }));
         assert_eq!(ncm["status"], "supported");
-        assert_eq!(ncm["stages"]["compute"]["encode_latency_ms"], 20.0);
+        assert_eq!(ncm["stages"]["compute"]["encode_latency_ms"]["mean"], 20.0);
+        assert_eq!(ncm["stages"]["compute"]["encode_latency_ms"]["samples"], 3);
         assert_eq!(ncm["stages"]["compute"]["items_per_s"], 50.0);
         let _ = fs::remove_dir_all(&tmp);
     }
