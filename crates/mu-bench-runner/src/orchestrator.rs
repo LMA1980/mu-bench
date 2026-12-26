@@ -43,6 +43,8 @@ pub struct RunOptions {
     pub batch_id: String,
     /// Optional explicit runtime ID filter.
     pub runtime_filter: Option<Vec<String>>,
+    /// Optional explicit runtime profile ID filter (`--profiles`).
+    pub profile_filter: Option<Vec<String>>,
     /// Optional explicit model ID filter.
     pub model_filter: Option<Vec<String>>,
     /// Optional wave filter (`1..=8`).
@@ -129,6 +131,21 @@ pub fn build_sanitizer_config(work_dir: &Path) -> SanitizerConfig {
             hostnames.push(trimmed.to_string());
         }
     }
+    if let Ok(out) = Command::new("hostname").output() {
+        if out.status.success() {
+            let full = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !full.is_empty() {
+                if let Some((short, _)) = full.split_once('.') {
+                    if !short.is_empty() && !hostnames.iter().any(|h| h == short) {
+                        hostnames.push(short.to_string());
+                    }
+                }
+                if !hostnames.iter().any(|h| h == &full) {
+                    hostnames.push(full);
+                }
+            }
+        }
+    }
     let mut forbidden_tokens = Vec::new();
     if let Ok(extra) = std::env::var("MU_BENCH_FORBIDDEN_TOKENS") {
         for tok in extra.split(',') {
@@ -137,14 +154,27 @@ pub fn build_sanitizer_config(work_dir: &Path) -> SanitizerConfig {
             }
         }
     }
-    let work_str = work_dir.display().to_string();
+    let mut workspace_prefixes = vec![work_dir.display().to_string()];
+    if let Ok(canon) = fs::canonicalize(work_dir) {
+        let cs = canon.display().to_string();
+        if !workspace_prefixes.iter().any(|p| p == &cs) {
+            workspace_prefixes.push(cs);
+        }
+    }
     let model_dir = std::env::var("MU_BENCH_MODEL_DIR")
         .unwrap_or_else(|_| work_dir.join("models").display().to_string());
+    let mut model_dir_prefixes = vec![model_dir.clone()];
+    if let Ok(canon) = fs::canonicalize(&model_dir) {
+        let cs = canon.display().to_string();
+        if !model_dir_prefixes.iter().any(|p| p == &cs) {
+            model_dir_prefixes.push(cs);
+        }
+    }
     SanitizerConfig {
         hostnames,
         forbidden_tokens,
-        workspace_prefixes: vec![work_str],
-        model_dir_prefixes: vec![model_dir],
+        workspace_prefixes,
+        model_dir_prefixes,
         toolchain_dir_prefixes: vec!["/opt/gcc-17".to_string(), "/opt/llvm-24".to_string()],
     }
 }
@@ -360,6 +390,7 @@ fn filter_catalog_and_registry(
         })
         .cloned()
         .collect();
+    let macos_tiers = detect_macos_perflevel_names();
     let selected_runtimes = registry
         .enabled_runtimes()
         .into_iter()
@@ -368,9 +399,69 @@ fn filter_catalog_and_registry(
                 .as_ref()
                 .is_none_or(|list| list.iter().any(|id| id == &rt.id))
         })
-        .cloned()
+        .filter_map(|rt| {
+            let mut cloned = rt.clone();
+            if let Some(ref profs) = opts.profile_filter {
+                cloned
+                    .profiles
+                    .retain(|p| profs.iter().any(|id| id == &p.id));
+                if cloned.profiles.is_empty() {
+                    return None;
+                }
+            } else {
+                let matched: Vec<RuntimeProfileSpec> = cloned
+                    .profiles
+                    .iter()
+                    .filter(|p| {
+                        p.matches_arch(std::env::consts::ARCH)
+                            && macos_tier_supported(p, macos_tiers.as_deref())
+                    })
+                    .cloned()
+                    .collect();
+                if !matched.is_empty() {
+                    cloned.profiles = matched;
+                }
+            }
+            Some(cloned)
+        })
         .collect();
     (selected_models, selected_runtimes)
+}
+
+fn detect_macos_perflevel_names() -> Option<Vec<String>> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let mut names = Vec::new();
+    for idx in 0..4 {
+        let key = format!("hw.perflevel{idx}.name");
+        if let Ok(out) = Command::new("sysctl").args(["-n", &key]).output() {
+            if out.status.success() {
+                let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !name.is_empty() {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    (!names.is_empty()).then_some(names)
+}
+
+fn macos_tier_supported(profile: &RuntimeProfileSpec, macos_tiers: Option<&[String]>) -> bool {
+    let Some(tiers) = macos_tiers else {
+        return true;
+    };
+    let lower_id = profile.id.to_ascii_lowercase();
+    if lower_id == "m5-perf" {
+        return tiers.iter().any(|t| t.eq_ignore_ascii_case("performance"));
+    }
+    if lower_id == "m5-eff" {
+        return tiers.iter().any(|t| t.eq_ignore_ascii_case("efficiency"));
+    }
+    if lower_id == "m5-super" {
+        return tiers.iter().any(|t| t.eq_ignore_ascii_case("super"));
+    }
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1928,6 +2019,59 @@ fn empty_index(latest: &str) -> BatchIndex {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn read_sysctl(key: &str) -> Option<String> {
+    let out = Command::new("sysctl").args(["-n", key]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!val.is_empty()).then_some(val)
+}
+
+#[cfg(target_os = "macos")]
+fn hardware_summary() -> HardwareTargetSummary {
+    let soc =
+        read_sysctl("machdep.cpu.brand_string").unwrap_or_else(|| "Apple Silicon".to_string());
+    let mem_bytes = read_sysctl("hw.memsize")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let total_ram_gib = u32::try_from(mem_bytes / (1024 * 1024 * 1024)).unwrap_or(0);
+    let memlock_ceiling_gib = total_ram_gib.saturating_sub(4).max(total_ram_gib / 2);
+    let os_rel = read_sysctl("kern.osrelease").unwrap_or_else(|| "unknown".to_string());
+    let n_levels = read_sysctl("hw.nperflevels")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut parts = Vec::new();
+    for idx in 0..n_levels {
+        let name = read_sysctl(&format!("hw.perflevel{idx}.name"));
+        let cpus = read_sysctl(&format!("hw.perflevel{idx}.physicalcpu"));
+        if let (Some(n), Some(c)) = (name, cpus) {
+            parts.push(format!("{c}x {n}"));
+        }
+    }
+    let has_sme2 = read_sysctl("hw.optional.arm.FEAT_SME2").as_deref() == Some("1");
+    let isa_suffix = if has_sme2 {
+        " (ARMv9.2-A + SME2)"
+    } else {
+        " (ARMv9.2-A)"
+    };
+    let cluster_topology = if parts.is_empty() {
+        format!("Apple Silicon{isa_suffix}")
+    } else {
+        format!("{}{isa_suffix}", parts.join(" + "))
+    };
+    HardwareTargetSummary {
+        arch: std::env::consts::ARCH.to_string(),
+        soc,
+        total_ram_gib,
+        memlock_ceiling_gib,
+        kernel_release: format!("darwin-{os_rel}"),
+        cluster_topology,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 fn hardware_summary() -> HardwareTargetSummary {
     let kernel_release = fs::read_to_string("/proc/sys/kernel/osrelease")
         .map_or_else(|_| "linux-riscv64".to_string(), |s| s.trim().to_string());
@@ -2742,6 +2886,7 @@ esac
             work_dir: work_dir.clone(),
             batch_id: "2026-12".to_string(),
             runtime_filter: Some(vec!["rt-a".to_string()]),
+            profile_filter: None,
             model_filter: Some(vec!["m1".to_string()]),
             wave_filter: None,
             repeats: 1,
@@ -2819,6 +2964,7 @@ esac
             work_dir: work_dir.clone(),
             batch_id: "2026-12".to_string(),
             runtime_filter: Some(vec!["rt-a".to_string()]),
+            profile_filter: None,
             model_filter: Some(vec!["m1".to_string()]),
             wave_filter: None,
             repeats: 1,
@@ -2897,6 +3043,7 @@ esac
             work_dir: work_dir.clone(),
             batch_id: "2026-12".to_string(),
             runtime_filter: None,
+            profile_filter: None,
             model_filter: None,
             wave_filter: None,
             repeats: 1,
@@ -2988,6 +3135,7 @@ esac
             work_dir: work_dir.clone(),
             batch_id: "2026-12".to_string(),
             runtime_filter: None,
+            profile_filter: None,
             model_filter: Some(vec!["m1".to_string()]),
             wave_filter: None,
             repeats: 1,
@@ -3089,6 +3237,7 @@ esac
             work_dir: work_dir.clone(),
             batch_id: "2026-12".to_string(),
             runtime_filter: Some(vec!["rt-a".to_string()]),
+            profile_filter: None,
             model_filter: Some(vec!["m1".to_string()]),
             wave_filter: None,
             repeats: 1,
@@ -3178,6 +3327,7 @@ esac
             work_dir: work_dir.clone(),
             batch_id: "2026-12".to_string(),
             runtime_filter: Some(vec!["rt-b".to_string()]),
+            profile_filter: None,
             model_filter: Some(vec!["m2".to_string()]),
             wave_filter: None,
             repeats: 1,
@@ -3297,6 +3447,7 @@ esac
             work_dir: work_dir.clone(),
             batch_id: "2026-12".to_string(),
             runtime_filter: Some(vec!["rt-a".to_string()]),
+            profile_filter: None,
             model_filter: None,
             wave_filter: None,
             repeats: 1,
@@ -3428,6 +3579,7 @@ esac
             vlen_bits: 256,
             ime_matrix: false,
             runtime_flags: Vec::new(),
+            target_archs: Vec::new(),
         };
         let prep = super::PreparedProfile {
             rt: &rt,
@@ -3580,6 +3732,7 @@ esac
             vlen_bits: if ime_matrix { 1024 } else { 256 },
             ime_matrix,
             runtime_flags: Vec::new(),
+            target_archs: Vec::new(),
         };
 
         let x100 = mk_profile("x100-rvv", false);
@@ -4011,6 +4164,7 @@ esac
             work_dir: work_dir.clone(),
             batch_id: "2026-12".to_string(),
             runtime_filter: None,
+            profile_filter: None,
             model_filter: None,
             wave_filter: None,
             repeats: 1,

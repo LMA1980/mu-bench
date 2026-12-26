@@ -22,7 +22,15 @@ pub struct SanitizerConfig {
 }
 
 const DEFAULT_PATH_PREFIXES: &[&str] = &[
-    "/home/", "/Users/", "/var/", "/srv/", "/tmp/", "/opt/", "/run/", "/root/",
+    "/home/",
+    "/Users/",
+    "/private/",
+    "/var/",
+    "/srv/",
+    "/tmp/",
+    "/opt/",
+    "/run/",
+    "/root/",
 ];
 
 const INTERNAL_DOMAIN_SUFFIXES: &[&str] = &[".internal", ".local", ".home.arpa"];
@@ -48,9 +56,16 @@ pub fn sanitize_text(input: &str, cfg: &SanitizerConfig) -> String {
         }
     }
 
-    for token in cfg.hostnames.iter().chain(cfg.forbidden_tokens.iter()) {
-        if !token.trim().is_empty() {
-            out = replace_case_insensitive(&out, token.trim(), "<REDACTED_HOST>");
+    for token in &cfg.hostnames {
+        let trimmed = token.trim();
+        if !trimmed.is_empty() {
+            out = replace_bounded_token_case_insensitive(&out, trimmed, "<REDACTED_HOST>");
+        }
+    }
+    for token in &cfg.forbidden_tokens {
+        let trimmed = token.trim();
+        if !trimmed.is_empty() {
+            out = replace_case_insensitive(&out, trimmed, "<REDACTED_HOST>");
         }
     }
 
@@ -116,8 +131,17 @@ fn scan_value(path: &str, val: &Value, cfg: &SanitizerConfig) -> Result<(), Sche
 
 fn check_string(path: &str, text: &str, cfg: &SanitizerConfig) -> Result<(), SchemaError> {
     let lower = text.to_ascii_lowercase();
-    for host in cfg.hostnames.iter().chain(cfg.forbidden_tokens.iter()) {
+    for host in &cfg.hostnames {
         let trimmed = host.trim();
+        if !trimmed.is_empty() && contains_bounded_token_case_insensitive(&lower, trimmed) {
+            return Err(SchemaError::MachineLeakage {
+                path: path.to_string(),
+                reason: "forbidden host or token identifier present".to_string(),
+            });
+        }
+    }
+    for token in &cfg.forbidden_tokens {
+        let trimmed = token.trim();
         if !trimmed.is_empty() && lower.contains(&trimmed.to_ascii_lowercase()) {
             return Err(SchemaError::MachineLeakage {
                 path: path.to_string(),
@@ -311,6 +335,60 @@ const fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
     ip.is_private() || ip.is_loopback() || ip.is_link_local()
 }
 
+fn has_non_alnum_boundaries(haystack: &[u8], start: usize, end: usize) -> bool {
+    let prev_ok = start == 0 || !haystack[start - 1].is_ascii_alphanumeric();
+    let next_ok = end == haystack.len() || !haystack[end].is_ascii_alphanumeric();
+    prev_ok && next_ok
+}
+
+fn contains_bounded_token_case_insensitive(lower_hay: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let lower_needle = needle.to_ascii_lowercase();
+    let hay_bytes = lower_hay.as_bytes();
+    let mut start = 0;
+    while let Some(found) = lower_hay[start..].find(&lower_needle) {
+        let abs = start + found;
+        let end = abs + lower_needle.len();
+        if has_non_alnum_boundaries(hay_bytes, abs, end) {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn replace_bounded_token_case_insensitive(
+    haystack: &str,
+    needle: &str,
+    replacement: &str,
+) -> String {
+    if needle.is_empty() {
+        return haystack.to_string();
+    }
+    let lower_hay = haystack.to_ascii_lowercase();
+    let lower_needle = needle.to_ascii_lowercase();
+    let hay_bytes = lower_hay.as_bytes();
+    let mut result = String::with_capacity(haystack.len());
+    let mut idx = 0;
+    while let Some(found) = lower_hay[idx..].find(&lower_needle) {
+        let abs = idx + found;
+        let end = abs + lower_needle.len();
+        if has_non_alnum_boundaries(hay_bytes, abs, end) {
+            result.push_str(&haystack[idx..abs]);
+            result.push_str(replacement);
+            idx = end;
+        } else {
+            let step = haystack[abs..].chars().next().map_or(1, char::len_utf8);
+            result.push_str(&haystack[idx..abs + step]);
+            idx = abs + step;
+        }
+    }
+    result.push_str(&haystack[idx..]);
+    result
+}
+
 fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
     if needle.is_empty() {
         return haystack.to_string();
@@ -327,4 +405,54 @@ fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> 
     }
     result.push_str(&haystack[idx..]);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_hostname_uses_token_boundaries_without_false_positives() {
+        let cfg = SanitizerConfig {
+            hostnames: vec!["box".to_string(), "mac".to_string()],
+            forbidden_tokens: vec!["secret-tok".to_string()],
+            ..SanitizerConfig::default()
+        };
+
+        let ok_json = serde_json::json!({
+            "companion_commits": {
+                "jero-arch-machine": "0123456789abcdef",
+                "sandbox_mode": "peak_macs",
+                "mailbox_id": "abc"
+            }
+        })
+        .to_string();
+        assert!(assert_zero_machine_leakage(&ok_json, &cfg).is_ok());
+
+        let clean = sanitize_text(
+            "metric=peak_macs host=mac ssh://box:22 node=mac.local",
+            &cfg,
+        );
+        assert!(clean.contains("metric=peak_macs"));
+        assert!(!clean.contains("host=mac"));
+        assert!(!clean.contains("://box:"));
+        assert!(!clean.contains("mac.local"));
+
+        for bad in [
+            serde_json::json!({ "msg": "mac" }).to_string(),
+            serde_json::json!({ "msg": "host=mac" }).to_string(),
+            serde_json::json!({ "msg": "ssh://box:22" }).to_string(),
+            serde_json::json!({ "msg": "prefix-mac-suffix" }).to_string(),
+            serde_json::json!({ "msg": "mac.local" }).to_string(),
+            serde_json::json!({ "msg": "embed-secret-tok-val" }).to_string(),
+        ] {
+            assert!(
+                matches!(
+                    assert_zero_machine_leakage(&bad, &cfg),
+                    Err(SchemaError::MachineLeakage { .. })
+                ),
+                "expected leakage error for {bad}"
+            );
+        }
+    }
 }

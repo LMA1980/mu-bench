@@ -37,6 +37,22 @@ pub struct RuntimeProfileSpec {
     /// Extra technical runtime flags passed to the workflow `execute` phase.
     #[serde(default)]
     pub runtime_flags: Vec<String>,
+    /// Optional host CPU architecture allow-list (e.g. `["riscv64"]`, `["aarch64"]`).
+    /// Empty means applicable on all host architectures.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_archs: Vec<String>,
+}
+
+impl RuntimeProfileSpec {
+    /// Return `true` when `arch` is permitted by [`Self::target_archs`] (empty list matches all).
+    #[must_use]
+    pub fn matches_arch(&self, arch: &str) -> bool {
+        self.target_archs.is_empty()
+            || self
+                .target_archs
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(arch))
+    }
 }
 
 /// Source provenance strategy for a runtime workflow.
@@ -624,7 +640,21 @@ mod tests {
             .iter()
             .find(|r| r.id == "jero-engine")
             .expect("jero-engine runtime");
-        assert_eq!(jero.profiles.len(), 3);
+        assert_eq!(jero.profiles.len(), 7);
+        assert_eq!(
+            jero.profiles
+                .iter()
+                .filter(|p| p.matches_arch("riscv64"))
+                .count(),
+            3
+        );
+        assert_eq!(
+            jero.profiles
+                .iter()
+                .filter(|p| p.matches_arch("aarch64"))
+                .count(),
+            4
+        );
         for prof in &jero.profiles {
             assert!(
                 prof.runtime_flags.iter().any(|f| f == "--no-mlock"),
@@ -657,5 +687,30 @@ mod tests {
                 "llama-cpp-upstream should remain static-refused for {id}"
             );
         }
+    }
+
+    #[test]
+    fn profile_target_archs_filtering() {
+        let all_arch = RuntimeProfileSpec {
+            id: "any".to_string(),
+            display_name: "Any".to_string(),
+            cpu_cluster: "Any".to_string(),
+            cpu_affinity_mask: "0x1".to_string(),
+            threads: 1,
+            vlen_bits: 128,
+            ime_matrix: false,
+            runtime_flags: Vec::new(),
+            target_archs: Vec::new(),
+        };
+        assert!(all_arch.matches_arch("riscv64"));
+        assert!(all_arch.matches_arch("aarch64"));
+
+        let arm_only = RuntimeProfileSpec {
+            target_archs: vec!["aarch64".to_string()],
+            ..all_arch
+        };
+        assert!(arm_only.matches_arch("aarch64"));
+        assert!(arm_only.matches_arch("AARCH64"));
+        assert!(!arm_only.matches_arch("riscv64"));
     }
 }
